@@ -12,7 +12,7 @@ uid = 0xe6c777be
 name = "syncthing_client"
 vendor = "Local development"
 executable_name = "syncthing_client.exe"
-version = [0, 5, 0]
+version = [0, 5, 1]
 
 [application]
 caption = "syncthing_client"
@@ -21,4 +21,3 @@ icon = "icon.svg"
 
 # Add translations as [application.localizations.fr], with caption and
 # short_caption. The SDK compiles the menu resources; no RSS files are needed.
-

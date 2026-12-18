@@ -256,7 +256,7 @@ constexpr absl::Duration kBeaconInterval = absl::Seconds(30);
 
 // Shown in the window header so a screenshot alone proves which build is
 // installed on the phone. Keep in sync with [package] version in symbian.toml.
-constexpr char kBuildTag[] = "v0.5.0";
+constexpr char kBuildTag[] = "v0.5.1";
 // Process-lifetime configuration/state: workers can be completing a native RPC on Exit.
 direct::Config* g_direct=nullptr;
 std::string g_config_error;
@@ -1023,7 +1023,7 @@ void Draw(CWindowGc* absl_nonnull gc, CFont* absl_nonnull font, TSize size,
   Text(gc, status, 16, y);
   y += id_step;
   const std::string ip = CurrentIpSnapshot();
-  Text(gc, g_direct ? "Server: " + g_direct->host + ":" + std::to_string(g_direct->port) : ip.empty() ? "IP: none - Wi-Fi down?" : "IP: " + ip, 16, y);
+  Text(gc, !g_config_error.empty() ? "WLAN: not started" : g_direct ? "Server: " + g_direct->host + ":" + std::to_string(g_direct->port) : ip.empty() ? "IP: none - Wi-Fi down?" : "IP: " + ip, 16, y);
   for (int i = start; i < count; ++i) {
     Text(gc, wrapped[static_cast<std::size_t>(i)], 16,
          first_line + (i - start) * line_height);
@@ -1300,4 +1300,3 @@ int main() {
   session.Close();
   return result;
 }
-

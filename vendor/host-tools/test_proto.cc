@@ -119,6 +119,19 @@ static void TestDeviceId() {
   // 52 base32 chars + 4 Luhn chars = 56, in 8 groups of 7 with 7 hyphens.
   CHECK_EQ(id.size(), 63u);
   CHECK_EQ(id, std::string(KnownDeviceIdForAbc));
+  CHECK_EQ(ParseDeviceId(id), std::string(reinterpret_cast<const char*>(digest), 32));
+  CHECK(ParseDeviceId(id.substr(0, 15)).empty());
+  CHECK(ParseDeviceId("").empty());
+  for (size_t i=0; i<id.size(); ++i) {
+    auto bad=id;
+    bad[i]=(id[i]=='A'?'B':'A');
+    CHECK(ParseDeviceId(bad).empty());
+  }
+  for (unsigned i=0; i<256; ++i) {
+    std::uint8_t bytes[32];
+    std::memset(bytes, i, 32);
+    CHECK_EQ(ParseDeviceId(DeviceIdString(bytes)), std::string(reinterpret_cast<const char*>(bytes),32));
+  }
 
   Sha256String("", digest);
   CHECK_EQ(DeviceIdString(digest), std::string(KnownDeviceIdForEmpty));

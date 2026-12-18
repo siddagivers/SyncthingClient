@@ -21,6 +21,7 @@
 #include <mbedtls/net_sockets.h>
 #include <psa/crypto.h>
 #include "proto/sha256.h"
+#include "proto/deviceid.h"
 
 namespace direct {
 namespace {
@@ -205,8 +206,10 @@ class TlsClient : public bep::ByteStream {
     if(r) return Error("secure RNG",r);
     r=mbedtls_x509_crt_parse(&local_,reinterpret_cast<const unsigned char*>(cfg.phone_cert.c_str()),cfg.phone_cert.size()+1);
     if(r) return Error("phone certificate",r);
-    r=mbedtls_x509_crt_parse(&peer_,reinterpret_cast<const unsigned char*>(cfg.peer_cert.c_str()),cfg.peer_cert.size()+1);
-    if(r) return Error("peer certificate",r);
+    if (!cfg.peer_cert.empty()) {
+      r=mbedtls_x509_crt_parse(&peer_,reinterpret_cast<const unsigned char*>(cfg.peer_cert.c_str()),cfg.peer_cert.size()+1);
+      if(r) return Error("peer certificate",r);
+    }
     r=mbedtls_pk_parse_key(&key_,reinterpret_cast<const unsigned char*>(cfg.phone_key.c_str()),cfg.phone_key.size()+1,nullptr,0,mbedtls_ctr_drbg_random,&rng_);
     if(r) return Error("phone private key",r);
     r=mbedtls_ssl_config_defaults(&conf_,MBEDTLS_SSL_IS_CLIENT,MBEDTLS_SSL_TRANSPORT_STREAM,MBEDTLS_SSL_PRESET_DEFAULT);
@@ -215,6 +218,8 @@ class TlsClient : public bep::ByteStream {
     mbedtls_ssl_conf_min_tls_version(&conf_,MBEDTLS_SSL_VERSION_TLS1_2);
     mbedtls_ssl_conf_max_tls_version(&conf_,MBEDTLS_SSL_VERSION_TLS1_3);
     mbedtls_ssl_conf_authmode(&conf_,MBEDTLS_SSL_VERIFY_REQUIRED);
+    // With peer_id the initialized trust list is empty. Verify() authorizes
+    // only the matching leaf. Both TLS versions require a non-null CA list.
     mbedtls_ssl_conf_ca_chain(&conf_,&peer_,nullptr);
     // Syncthing authenticates the exact device certificate (Device ID), not
     // a DNS hostname. Keep expiry and other verification flags enabled.
@@ -231,6 +236,7 @@ class TlsClient : public bep::ByteStream {
     socket_.deadline=absl::Now()+absl::Seconds(40);
     sink.OnLine("TLS: client handshake + certificate pin");
     do{r=mbedtls_ssl_handshake(&ssl_);}while((r==MBEDTLS_ERR_SSL_WANT_READ||r==MBEDTLS_ERR_SSL_WANT_WRITE)&&absl::Now()<socket_.deadline);
+    if (mismatch_) return absl::UnauthenticatedError("TLS: PC Device ID mismatch");
     if(r) return Error("TLS handshake",r);
     if(mbedtls_ssl_get_verify_result(&ssl_)!=0 || !verified_) return absl::UnauthenticatedError("peer certificate not verified");
     const char* negotiated=mbedtls_ssl_get_alpn_protocol(&ssl_);
@@ -260,7 +266,11 @@ class TlsClient : public bep::ByteStream {
  private:
   static int Verify(void* ctx,mbedtls_x509_crt* cert,int depth,std::uint32_t* flags){
     auto* self=static_cast<TlsClient*>(ctx);
-    if(depth!=0 || CertId(*cert)!=self->pin_) { *flags|=MBEDTLS_X509_BADCERT_NOT_TRUSTED; return 0; }
+    if (depth != 0 || CertId(*cert) != self->pin_) {
+      self->mismatch_ = true;
+      *flags |= MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+      return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
+    }
     *flags &= ~MBEDTLS_X509_BADCERT_NOT_TRUSTED;
     self->verified_=(*flags==0);
     return 0;
@@ -278,12 +288,13 @@ class TlsClient : public bep::ByteStream {
   absl::Status Error(const char* stage,int r){return absl::UnavailableError(TlsError(stage,r)+"; socket="+std::to_string(socket_.last_error));}
   Socket& socket_;
   mbedtls_ssl_context ssl_;mbedtls_ssl_config conf_;mbedtls_x509_crt local_,peer_;mbedtls_pk_context key_;mbedtls_entropy_context entropy_;mbedtls_ctr_drbg_context rng_;
-  std::string pin_;bool verified_=false;
+  std::string pin_;bool verified_=false, mismatch_=false;
 };
 } // namespace
 
 absl::StatusOr<Config> LoadConfig(){
-  auto settings=ReadSmall(u"settings.txt");if(!settings.ok())return settings.status();
+  auto settings=ReadSmall(u"settings.txt");if(!settings.ok())return absl::FailedPreconditionError(
+      "Cannot read C:\\SyncthingConfig\\settings.txt (" + std::string(settings.status().message()) + ")");
   Config c;
   for(size_t p=0;p<settings->size();){
     size_t end=settings->find('\n',p);if(end==std::string::npos)end=settings->size();
@@ -293,18 +304,31 @@ absl::StatusOr<Config> LoadConfig(){
     std::string key=line.substr(0,eq),value=line.substr(eq+1);unsigned n=0;
     if(key=="server")c.host=value;
     else if(key=="folder")c.folder=value;
+    else if(key=="peer_id") {
+      if (!c.peer_id.empty()) return absl::InvalidArgumentError("duplicate peer_id");
+      c.peer_id=bep::ParseDeviceId(value);
+      if (c.peer_id.empty()) return absl::InvalidArgumentError("invalid peer_id: copy full PC Device ID");
+    }
     else if(key=="port"&&ParseNumber(value,65535,&n)&&n>0)c.port=static_cast<std::uint16_t>(n);
     else if(key=="iap"&&ParseNumber(value,std::numeric_limits<unsigned>::max(),&n))c.iap=n;
     else return absl::InvalidArgumentError("invalid settings key/value: "+key);
   }
   TUint32 address=0;
   if(!ParseIp(c.host,&address)||c.folder.empty()||c.folder.size()>128||c.folder.find_first_of("\r\n\t")!=std::string::npos)return absl::InvalidArgumentError("settings: valid server IPv4 and folder required");
-  auto cert=ReadSmall(u"phone.crt"),key=ReadSmall(u"phone.key"),peer=ReadSmall(u"peer.crt");
-  if(!cert.ok()||!key.ok()||!peer.ok())return absl::FailedPreconditionError("missing phone.crt, phone.key or peer.crt");
-  c.phone_cert=std::move(*cert);c.phone_key=std::move(*key);c.peer_cert=std::move(*peer);
+  auto cert=ReadSmall(u"phone.crt"),key=ReadSmall(u"phone.key");
+  if(!cert.ok())return absl::FailedPreconditionError("cannot read phone.crt");
+  if(!key.ok())return absl::FailedPreconditionError("cannot read phone.key");
+  c.phone_cert=std::move(*cert);c.phone_key=std::move(*key);
   auto local_id=ParseCert(c.phone_cert);if(!local_id.ok())return local_id.status();
-  auto peer_id=ParseCert(c.peer_cert);if(!peer_id.ok())return peer_id.status();
-  c.local_id=std::move(*local_id);c.peer_id=std::move(*peer_id);
+  c.local_id=std::move(*local_id);
+  // Only legacy configurations without a peer_id may use peer.crt.
+  if (c.peer_id.empty()) {
+    auto peer=ReadSmall(u"peer.crt");
+    if(!peer.ok())return absl::FailedPreconditionError("set peer_id or supply peer.crt");
+    c.peer_cert=std::move(*peer);
+    auto peer_id=ParseCert(c.peer_cert);if(!peer_id.ok())return peer_id.status();
+    c.peer_id=std::move(*peer_id);
+  }
   if(c.local_id==c.peer_id)return absl::InvalidArgumentError("phone and peer certificates must differ");
   return c;
 }
@@ -326,7 +350,7 @@ void Run(const Config& cfg,bep::FolderSource& folder,bep::StatusSink& sink,const
       if(!s.ok()){++failures;state.store(2);sink.OnLine(std::string(s.message()));Delay(stop,10);continue;}
       state.store(3);failures=0;
       bep::SessionConfig session;
-      session.folder_id=cfg.folder;session.device_name="SymbianSync";session.client_name="syncthing-symbian";session.client_version="0.5.0";
+      session.folder_id=cfg.folder;session.device_name="SymbianSync";session.client_name="syncthing-symbian";session.client_version="0.5.1";
       session.local_device_id=cfg.local_id;session.peer_device_id=cfg.peer_id;
       for(int i=0;i<8;++i)session.version_counter_id=(session.version_counter_id<<8)|static_cast<unsigned char>(cfg.local_id[i]);
       bep::Session protocol(tls,sink,folder,session);

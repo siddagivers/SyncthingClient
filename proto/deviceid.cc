@@ -69,6 +69,29 @@ std::string DeviceIdString(const std::uint8_t digest[32]) {
   return out;
 }
 
+std::string ParseDeviceId(const std::string& id) {
+  if (id.size() != 63) return {};
+  std::uint8_t digest[32] = {};
+  std::uint32_t buffer = 0;
+  int bits = 0;
+  std::size_t written = 0;
+  // Eight groups of seven. Every second group ends in a checksum.
+  for (std::size_t i = 0; i < 56; ++i) {
+    if (i % 14 == 13) continue;
+    int cp = CodePoint32(id[i + i / 7]);
+    if (cp < 0) return {};
+    buffer = (buffer << 5) | static_cast<unsigned>(cp);
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      digest[written++] = static_cast<std::uint8_t>(buffer >> bits);
+    }
+  }
+  // Also checks separators, all four Luhn characters and unused padding bits.
+  if (written != sizeof(digest) || DeviceIdString(digest) != id) return {};
+  return std::string(reinterpret_cast<const char*>(digest), sizeof(digest));
+}
+
 std::string DeviceIdFromDer(const std::string& der) {
   std::uint8_t digest[32];
   Sha256String(der, digest);

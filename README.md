@@ -1,29 +1,30 @@
 # Syncthing Client for Symbian Belle / Anna (ARMv6)
 
-**0.5.0 experimental direct-connect build.** This is a native Symbian C++ BEP client, not the Android wrapper or a port of Syncthing's entire Go daemon. The Android fork runs a native Syncthing process and manages its lifecycle; on Symbian we implement the WLAN/TCP/TLS/BEP layers directly.
+**0.5.1 experimental direct-connect build.** This is a native Symbian C++ BEP client, not the Android wrapper or a port of Syncthing's entire Go daemon. The Android fork runs a native Syncthing process and manages its lifecycle; on Symbian we implement the WLAN/TCP/TLS/BEP layers directly.
 
 ## First installation on Nokia N8
 
 1. Install the signed development SIS. If Symbian rejects upgrading because the signer differs from the old test package, exit and uninstall only the old application; back up shared data first. Do not remove `C:\SyncthingShare` or an existing phone identity.
-2. On the machine running Syncthing, identify its LAN IPv4 address and **device** certificate `cert.pem` (not `https-cert.pem` and never the server's `key.pem`). `syncthing paths` shows the config directory on current versions. Keep your existing Syncthing identity intact. Syncthing normally uses ECDSA; this SDK supports ECDSA/RSA, not Ed25519. If the certificate is unsupported, use a separate test Syncthing instance.
-3. Run this from the repository on a computer with Python 3 and OpenSSL:
+2. On the PC, open Syncthing → Actions → Show ID and copy the full Device ID. Identify the LAN IPv4 address and TCP sync port. The web interface uses a separate port. This SDK supports ECDSA/RSA certificates. Ed25519 certificates still require a different TLS implementation.
+3. Run this from the repository with Python 3 and OpenSSL. Substitute your PC address, full ID (eight groups of seven) and shared folder ID.
 
    ```sh
    python3 vendor/host-tools/configure_phone.py \
      --server 192.168.1.100 \
-     --peer-cert /path/to/syncthing/cert.pem \
+     --peer-id 'PASTE-FULL-PC-DEVICE-ID-HERE' \
      --folder symbiantest \
      --output ./SyncthingConfig
    ```
 
-   Replace `192.168.1.100` with the actual **server** IP, not the Nokia's IP. Use the same `--folder` ID as in Syncthing. The script creates a unique ECDSA P-256 phone certificate and key, pins the server's public certificate, and prints both device IDs. Re-running it preserves the phone identity. Keep `phone.key` private and backed up; do not commit the generated config to Git.
-4. Copy the entire `SyncthingConfig` directory to exactly `C:\SyncthingConfig\` on the Nokia (not the shared folder). It must contain `settings.txt`, `phone.crt`, `phone.key`, `peer.crt`. The contents of the settings file look like:
+   Each new configuration gets a unique ECDSA P-256 phone identity. Reuse the same output directory to keep the phone identity across upgrades. Keep `phone.key` private and backed up. Exclude the whole directory from version control and synchronization.
+4. Copy `settings.txt`, `phone.crt` and `phone.key` into `C:\SyncthingConfig\` on the Nokia. The app verifies the SHA-256 digest of the actual server certificate against `peer_id`. An invalid or duplicate ID stops setup. When `peer_id` is set, any old `peer.crt` is ignored. For legacy configurations without `peer_id`, use `--peer-cert /path/to/cert.pem` in place of `--peer-id ...` and also copy the generated `peer.crt`. Never copy the PC's private key or use the GUI certificate.
 
    ```ini
    server=192.168.1.100
    port=22000
    folder=symbiantest
    iap=0
+   peer_id=PASTE-FULL-PC-DEVICE-ID-HERE
    ```
 
    `iap=0` asks the phone to choose a WLAN access point. If a valid numeric WLAN IAP ID is known, set it here for unattended reconnects. An IAP is not the Wi-Fi password, SSID or IP address. Start with a manually connected WLAN and an unlocked screen.
@@ -34,7 +35,7 @@
 
 - WLAN Start error: access point selection, association, password, WLAN availability. The native `RConnection` owns an explicit WLAN connection and is kept open between TCP retries; it is not dependent on Open C/UDP discovery.
 - TCP connect error before TLS: server IP/port, WLAN routing/AP isolation, firewall or listener. A bind error `-14` for the *old inbound listener* is irrelevant in direct mode.
-- TLS error: wrong `peer.crt`, wrong/mismatched phone cert/key, unsupported certificate algorithm, incorrect device time, missing secure native RNG or rejected remote device. Check the server logs and compare Device IDs. The secure RNG uses `TRandom::SecureRandomL`; the SDK cannot catch native leaves, so an RNG failure may terminate the test process instead of silently using weak entropy.
+- TLS error: wrong PC Device ID or legacy `peer.crt`, wrong/mismatched phone cert/key, unsupported certificate algorithm, incorrect device time, missing secure native RNG or rejected remote device. Check the server logs and compare Device IDs. The secure RNG uses `TRandom::SecureRandomL`; the SDK cannot catch native leaves, so an RNG failure may terminate the test process instead of silently using weak entropy.
 - BEP folder error: confirm exact folder ID and both device IDs in sharing configuration. The client sends a primary ClusterConfig and now waits for the matching peer primary ClusterConfig before its index.
 - Screen off: connection ownership and reconnect run on a worker; this build does **not** disable Symbian WLAN power-saving globally or guarantee connectivity during suspend. Test awake first, then screen off and wake. For repeatable diagnosis note which last log line and error number appear.
 

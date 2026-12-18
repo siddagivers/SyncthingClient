@@ -14,6 +14,9 @@ namespace bep {
 // 56-character device ID string.
 std::string DeviceIdString(const std::uint8_t digest[32]);
 
+// Decode a canonical Device ID to its raw SHA-256 digest. Empty on error.
+std::string ParseDeviceId(const std::string& id);
+
 // Convenience: SHA-256 over the DER bytes, then format.
 std::string DeviceIdFromDer(const std::string& der);
 std::string DeviceIdFromDer(const std::vector<std::uint8_t>& der);
