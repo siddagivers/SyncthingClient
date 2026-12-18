@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SDK=${1:?pass the installed native SDK root}
+PROJ=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+TEMP=$(mktemp -d)
+trap 'rm -rf "$TEMP"' EXIT
+cd "$PROJ"
+COMMON=(-std=c++20 -I. "-I$SDK/host/include")
+SRC=(proto/sha256.cc proto/deviceid.cc proto/lz4block.cc proto/bep.cc proto/discovery.cc)
+g++ "${COMMON[@]}" vendor/host-tools/test_proto.cc "${SRC[@]}" "$SDK/host/lib/libsymbian_host.a" -o "$TEMP/test_proto"
+"$TEMP/test_proto"
+g++ "${COMMON[@]}" vendor/host-tools/test_session.cc "${SRC[@]}" proto/session.cc "$SDK/host/lib/libsymbian_host.a" -o "$TEMP/test_session"
+"$TEMP/test_session"

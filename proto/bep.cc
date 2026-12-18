@@ -9,7 +9,7 @@ namespace {
 
 // Bound for a single LZ4-decoded message body (Syncthing allows 500 MB on
 // the wire; we cap decompressed allocations far lower for embedded memory).
-constexpr std::size_t kMaxDecompressed = 64 * 1024 * 1024;
+constexpr std::size_t kMaxDecompressed = 16 * 1024 * 1024;
 
 bool ReadU16BE(const std::uint8_t* p, std::uint16_t* out) {
   *out = static_cast<std::uint16_t>((static_cast<std::uint16_t>(p[0]) << 8) |
@@ -296,7 +296,7 @@ static bool DecodeFileInfo(ProtoReader* r, FileInfo* f) {
 }
 
 bool DecodeHeader(ProtoReader* r, int* type, int* compression) {
-  *type = kMsgPing;
+  *type = kMsgClusterConfig;
   *compression = kCompressionNone;
   int field = 0;
   int wire = 0;
@@ -484,7 +484,12 @@ absl::Status ReadExact(ByteStream& stream, std::uint8_t* out,
   while (got < count) {
     absl::StatusOr<std::size_t> r = stream.Read(
         std::span<std::uint8_t>(out + got, count - got), deadline);
-    if (!r.ok()) return absl::Status(r.status());
+    if (!r.ok()) {
+      if (got && r.status().code()==absl::StatusCode::kDeadlineExceeded)
+        return absl::DataLossError("timeout mid-frame");
+      return r.status();
+    }
+    if (*r > count-got) return absl::DataLossError("invalid stream read length");
     if (*r == 0) {
       return absl::Status(absl::StatusCode::kUnavailable,
                           "stream closed by peer");
@@ -514,6 +519,7 @@ absl::Status SendMessage(ByteStream& stream, int type,
   if (header.size() > 0xFFFF) {
     return absl::InternalError("header too large");
   }
+  if (payload.size()>static_cast<size_t>(kMaxMessageLen)) return absl::ResourceExhaustedError("outbound message too large");
   std::vector<std::uint8_t> frame;
   frame.reserve(6 + header.size() + payload.size());
   AppendU16(&frame, static_cast<std::uint16_t>(header.size()));
@@ -534,7 +540,7 @@ absl::Status ReceiveMessage(ByteStream& stream, int* type, int* compression,
   std::vector<std::uint8_t> hdr_buf(hdr_len);
   if (hdr_len > 0) {
     s = ReadExact(stream, hdr_buf.data(), hdr_len, deadline);
-    if (!s.ok()) return s;
+    if (!s.ok()) return s.code()==absl::StatusCode::kDeadlineExceeded ? absl::DataLossError("timeout mid-frame") : s;
   }
   ProtoReader hdr_reader(hdr_buf.data(), hdr_buf.size());
   if (!DecodeHeader(&hdr_reader, type, compression)) {
@@ -543,7 +549,7 @@ absl::Status ReceiveMessage(ByteStream& stream, int* type, int* compression,
 
   std::uint8_t four[4];
   s = ReadExact(stream, four, 4, deadline);
-  if (!s.ok()) return s;
+  if (!s.ok()) return s.code()==absl::StatusCode::kDeadlineExceeded ? absl::DataLossError("timeout mid-frame") : s;
   std::uint32_t msg_len = (static_cast<std::uint32_t>(four[0]) << 24) |
                           (static_cast<std::uint32_t>(four[1]) << 16) |
                           (static_cast<std::uint32_t>(four[2]) << 8) |
@@ -555,11 +561,12 @@ absl::Status ReceiveMessage(ByteStream& stream, int* type, int* compression,
   std::vector<std::uint8_t> body(msg_len);
   if (msg_len > 0) {
     s = ReadExact(stream, body.data(), msg_len, deadline);
-    if (!s.ok()) return s;
+    if (!s.ok()) return s.code()==absl::StatusCode::kDeadlineExceeded ? absl::DataLossError("timeout mid-frame") : s;
   }
 
   if (*compression == kCompressionNone) {
-    payload->assign(reinterpret_cast<const char*>(body.data()), body.size());
+    if (body.empty()) payload->clear();
+    else payload->assign(reinterpret_cast<const char*>(body.data()), body.size());
     return absl::OkStatus();
   }
   if (*compression == kCompressionLz4) {
@@ -629,3 +636,4 @@ absl::Status ReceiveHello(ByteStream& stream, Hello* out,
 }
 
 }  // namespace bep
+
