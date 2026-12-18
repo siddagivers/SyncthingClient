@@ -7,3 +7,7 @@ compile_commands.json
 __pycache__/
 # Private test keys (throwaway harness identity - never commit keys)
 vendor/host-tools/test-identity/*.key
+
+
+# Local phone credentials/configuration
+SyncthingConfig/

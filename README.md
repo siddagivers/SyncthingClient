@@ -1,122 +1,67 @@
-# syncthing_client
+# Syncthing Client for Symbian Belle / Anna (ARMv6)
 
-Open this project in CLion: the `Symbian App` CMake profile is enabled.
-SDK location is the local `sdk-location.json` setting.
-Both the IDE profile and `symbian-pic` CLI preset select the actual
-cross compiler;
-no separately named “Symbian ARM” toolchain is required.
+**0.5.0 experimental direct-connect build.** This is a native Symbian C++ BEP client, not the Android wrapper or a port of Syncthing's entire Go daemon. The Android fork runs a native Syncthing process and manages its lifecycle; on Symbian we implement the WLAN/TCP/TLS/BEP layers directly.
+
+## First installation on Nokia N8
+
+1. Install the signed development SIS. If Symbian rejects upgrading because the signer differs from the old test package, exit and uninstall only the old application; back up shared data first. Do not remove `C:\SyncthingShare` or an existing phone identity.
+2. On the machine running Syncthing, identify its LAN IPv4 address and **device** certificate `cert.pem` (not `https-cert.pem` and never the server's `key.pem`). `syncthing paths` shows the config directory on current versions. Keep your existing Syncthing identity intact. Syncthing normally uses ECDSA; this SDK supports ECDSA/RSA, not Ed25519. If the certificate is unsupported, use a separate test Syncthing instance.
+3. Run this from the repository on a computer with Python 3 and OpenSSL:
+
+   ```sh
+   python3 vendor/host-tools/configure_phone.py \
+     --server 192.168.1.100 \
+     --peer-cert /path/to/syncthing/cert.pem \
+     --folder symbiantest \
+     --output ./SyncthingConfig
+   ```
+
+   Replace `192.168.1.100` with the actual **server** IP, not the Nokia's IP. Use the same `--folder` ID as in Syncthing. The script creates a unique ECDSA P-256 phone certificate and key, pins the server's public certificate, and prints both device IDs. Re-running it preserves the phone identity. Keep `phone.key` private and backed up; do not commit the generated config to Git.
+4. Copy the entire `SyncthingConfig` directory to exactly `C:\SyncthingConfig\` on the Nokia (not the shared folder). It must contain `settings.txt`, `phone.crt`, `phone.key`, `peer.crt`. The contents of the settings file look like:
+
+   ```ini
+   server=192.168.1.100
+   port=22000
+   folder=symbiantest
+   iap=0
+   ```
+
+   `iap=0` asks the phone to choose a WLAN access point. If a valid numeric WLAN IAP ID is known, set it here for unattended reconnects. An IAP is not the Wi-Fi password, SSID or IP address. Start with a manually connected WLAN and an unlocked screen.
+5. Add the printed **Phone device ID** to Syncthing as a remote device. It is the phone that dials the server, so no TCP listener or discovery on the phone is needed. Share a small, otherwise empty **Send & Receive** folder with the same folder ID. Allow the server's TCP sync port (normally 22000) on the trusted LAN firewall. Do not open the management GUI port or disable the firewall.
+6. Launch the Nokia application, select WLAN, and watch the log. It should show `WLAN: connection active`, `TCP connected; local IP ...`, `TLS verified: ... bep/1.0`, `Peer ClusterConfig confirmed`, `Sent index`. Try copying one small text file to `C:\SyncthingShare\` and a different small text file into the desktop folder. Keep the phone's clock correct for certificate validation.
+
+### Diagnostics (the new connection path)
+
+- WLAN Start error: access point selection, association, password, WLAN availability. The native `RConnection` owns an explicit WLAN connection and is kept open between TCP retries; it is not dependent on Open C/UDP discovery.
+- TCP connect error before TLS: server IP/port, WLAN routing/AP isolation, firewall or listener. A bind error `-14` for the *old inbound listener* is irrelevant in direct mode.
+- TLS error: wrong `peer.crt`, wrong/mismatched phone cert/key, unsupported certificate algorithm, incorrect device time, missing secure native RNG or rejected remote device. Check the server logs and compare Device IDs. The secure RNG uses `TRandom::SecureRandomL`; the SDK cannot catch native leaves, so an RNG failure may terminate the test process instead of silently using weak entropy.
+- BEP folder error: confirm exact folder ID and both device IDs in sharing configuration. The client sends a primary ClusterConfig and now waits for the matching peer primary ClusterConfig before its index.
+- Screen off: connection ownership and reconnect run on a worker; this build does **not** disable Symbian WLAN power-saving globally or guarantee connectivity during suspend. Test awake first, then screen off and wake. For repeatable diagnosis note which last log line and error number appear.
+
+## Sync status and limitations
+
+- This implementation supports file upload and download, SHA-256 checks per received block, temporary-file staging, cached version metadata, periodic rescan, and non-conflicting file updates. An existing locally altered file is not intentionally overwritten; concurrent versions are logged for manual resolution. No explicit deletion/tombstone propagation, no symlink support, and no promised empty-directory replication. Use a disposable test folder, not a production folder. The Symbian FAT filesystem is case-insensitive; files >2 GiB and very large index/block messages are unsupported. Hidden files/dirs are skipped. The share path remains `C:\SyncthingShare\`.
+- The client uses pinned device certificates and mutual TLS (TLS 1.2/1.3, ALPN `bep/1.0`) in **outbound** direct mode. It will not accept an invalid/missing configuration and silently fall back to the shared embedded test identity. The old inbound discovery code remains for reference only; direct mode does not start it.
+- Certificate/private key live in a user-readable directory on the test device. Protect the phone and its backup; production deployment should use the application's private data cage.
+- Native WLAN, native random DLL, TLS and storage APIs must still be verified on a real N8. This release is not a full Syncthing daemon replacement.
+
+## Build and verification
+
+SDK 0.3.0 with EKA2 ARM EABI streams, storage, timer and Mbed TLS libraries. Set `sdk-location.json` to your installed SDK. On the original development machine:
 
 ```sh
 symbian app build --project .
-symbian app run --project .
-symbian emu resolve --project .
+symbian package --project . --artifact .symbian/build/syncthing_client.exe
+symbian signing sign --identity dev-local --destination .symbian/package/syncthing_client_signed.sis .symbian/package/syncthing_client.sis
 ```
 
-ROM / drive Z lives in the user's shared firmware store. Settings inherit
-global -> SDK -> project -> command overrides. Import a dump with
-`symbian firmware import DUMP.7z --name device --use global`, or select one
-for this project with `symbian emu configure --scope project --project .
---firmware device`. Project selections use exact portable content IDs.
-`emulator.json` is optional; firmware is not included in this project or SDK.
-Use `sdk-run --firmware device` for one run, or put the same override in the
-IDE's program arguments. Debug accepts the same flags through `sdk-debug`.
-The current starter needs EKA2 ARM EABI imports and Window Server/font services;
-importing an EKA1 dump does not supply that missing application ABI.
+The `dev-local` signing identity is machine-specific. For fresh development signing, create one with `symbian signing create --identity dev-local --common-name 'Syncthing development'`.
 
-Choose **App Run** in CLion. It executes the installed SDK supervisor,
-which publishes a matching ELF/E32 pair and owns a fresh emulator instance.
-Choose **App Debug** to launch the emulator halted and attach ARM GDB;
-set a breakpoint in `LogTime`, continue, and tap the screen.
-GDB uses the app's actual runtime mapping. Stop reaps the emulator.
-The generated debug configuration requires the declared ARM GDB executable.
+Host codec unit tests and scripted session regression tests:
 
-The app displays hello world and appends local system time for each tap or
-Enter/centre key. It adds a second row after a 1.5-second timer Future;
-Clear cancels those Tasks before they can update the view. Its TimerPump and
-EventMailbox share one Window Server event-thread wait. The modern C++ runtime,
-Abseil Status and timer tasks are required and enabled unconditionally.
-The selected firmware must provide libpthread.dll. The app adapts to compact
-screens and uses the default font.
-It retains the latest twelve lines. Clear removes them; Exit or Escape
-cancels and drains outstanding requests and closes
-handles. Left/right softkeys provide Clear/Exit; Backspace clears.
-On the smallest screens only the newest fitting rows are visible.
-Focus loss disables input; focus gain redraws.
+```sh
+SDK=/ai/docker-migration/runtime/apps/opencode/build-tools/symbian/sdk
+bash vendor/host-tools/run_regression_tests.sh "$SDK"
+```
 
-Edit `app.cc` for drawing, input and timer behavior. State lives in the
-window event loop that uses it; `LogTime` formats the local time and returns
-an Abseil Status. ASCII is converted to UTF-16 at the W32 API.
-No Qt dependency is needed by this native W32 app.
-
-The runtime disables C++ exceptions and RTTI. Ordinary allocation failure
-exits with KErrNoMemory; STL allocation is not a recoverable StatusOr API.
-The selected SDK supplies the target headers, frozen ordinal proxies,
-runtime libraries and compiler. Firmware, the emulator and guest GDB are
-configured separately; firmware is copied into a disposable instance for
-each run.
-
-Target ISA: **armv6**, 32-bit ARM EABI soft-float.
-New projects use armv6 by default. Use `symbian init --architecture armv5t`
-to select the older ISA.
-ISA selection does not identify the physical processor from a ROM dump. Keep
-separate CMake build trees for different targets; the SDK chooses the matching
-runtime archive. Target selection lives once in `symbian-project.json`'s
-`preferences.architecture`; CMake, the CLI and the IDE use that same value.
-Change it and reconfigure in a separate build tree. Reconfiguration checks
-compiler/target identity.
-
-Application UID 0xe6c777be is an experimental development identity.
-The example is fixed-orientation and has no persistent storage. It has
-not been validated on a physical phone. Its package registers an application
-menu entry. Edit `[application]` in `symbian.toml` for the fallback caption,
-short caption and project-relative SVG icon. Add a
-`[application.localizations.fr]` table with `caption` and `short_caption`
-to translate the menu entry. The SDK compiles these assets; application code
-needs no RSS files. In-app text remains separate from menu translations.
-
-## Syncthing interop status (verified 2026-12-12)
-
-### Host verification (authoritative)
-`./vendor/host-tools/run_host_test.sh` recreates the whole environment and
-runs 13 checks against a real Syncthing v2.2.0 daemon: SHA-256/device-ID/
-protobuf/LZ4/framing unit tests, local-discovery beacon received and
-registered by Syncthing (DeviceDiscovered fires), TLS 1.3 + ALPN bep/1.0
-session, hello/ClusterConfig/index exchange, block request served, file
-synced byte-identical, folder completion 100%. Currently: 13/13 PASS.
-
-### On-device (EKA2L1 0.1.0, RM-596 N8 Belle)
-The app boots, shows its device ID, binds TCP :22000, runs the discovery
-beacon (desktop Syncthing receives the 30 s broadcasts from the guest egress
-IP), and completes a real TLS 1.3 BEP session with desktop Syncthing:
-hello, ClusterConfig, two-way index, 16 KiB block pipelining; small files
-sync byte-identical to the desktop. Signed package:
-`.symbian/package/syncthing_client_signed.sis`.
-
-### Known emulator-only gaps (real hardware unaffected)
-1. EKA2L1 never completes the esock "send to" RPC (opcode 0x29 missing in
-   master): the UDP beacon runs on its own worker thread so a parked RPC
-   cannot freeze the app.
-2. Inbound TCP delivery is flaky (forwarder hands connections to the guest
-   only while an accept RPC is pending): the listener uses a 60 s accept
-   deadline to stay pending.
-3. The esock bridge answers sustained guest send bursts with KErrGeneral;
-   TLS writes are chunked 4 KiB / 30 ms to stay under the ceiling (the SDK
-   also caps one Write at 32 KiB).
-4. The guest File Server caches directory listings: files created on the
-   host side of C:\SyncthingShare after the first access may not appear in
-   the advertised index until a fresh boot.
-5. Syncthing logs `Peer did not negotiate bep/1.0` because the SDK TLS ALPN
-   whitelist only carries HTTP identifiers; Syncthing proceeds anyway.
-
-### SDK gaps worked around in this project
-- The package requests the `NetworkServices` process capability (E32 mask
-  8192), required by Symbian's TCP/UDP protocol layer.
-- The discovery beacon uses native esock `RSocket::SendTo`, matching the
-  SDK's `BroadcastProbe`. Open C is unsuitable for this operation because
-  its Symbian `SO_BROADCAST` constant is `-1` ("not supported") and its
-  libc bridge rejected the broadcast with EACCES on physical hardware.
-- `symbian_entropy.cc` overrides the fail-closed `mbedtls_hardware_poll`
-  stub in the prebuilt libmbedcrypto.a (otherwise psa_crypto_init fails and
-  every TLS setup dies with "PSA crypto initialization failed").
-- Block size default reduced to 16 KiB (Syncthing-native) for pipelined
-  flow control; see proto/session.h.
+The older `vendor/host-tools/run_host_test.sh` is a historical real-Syncthing TLS-bridge harness for the old demo identities. It requires its own test keys; it is not an authoritative test of the new physical-phone WLAN/TLS transport. A host test cannot prove a device ABI or WLAN behavior.

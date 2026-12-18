@@ -32,7 +32,7 @@
 namespace bep {
 
 constexpr std::uint32_t kHelloMagic = 0x2EA7D90B;
-constexpr std::int32_t kMaxMessageLen = 500 * 1000 * 1000;
+constexpr std::int32_t kMaxMessageLen = 16 * 1024 * 1024;
 constexpr std::int32_t kMaxHelloLen = 32767;
 
 enum MessageType : int {
@@ -205,3 +205,4 @@ void AppendU32(std::vector<std::uint8_t>* out, std::uint32_t v);
 }  // namespace bep
 
 #endif  // SYMBIAN_SYNC_CLIENT_PROTO_BEP_H_
+

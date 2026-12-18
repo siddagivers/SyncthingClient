@@ -1,0 +1,21 @@
+#ifndef SYMBIAN_SYNC_DIRECT_CLIENT_H_
+#define SYMBIAN_SYNC_DIRECT_CLIENT_H_
+#include <atomic>
+#include <cstdint>
+#include <string>
+#include "absl/status/statusor.h"
+#include "proto/session.h"
+
+namespace direct {
+struct Config {
+  std::string host, folder, phone_cert, phone_key, peer_cert;
+  std::uint16_t port = 22000;
+  std::uint32_t iap = 0;
+  std::string local_id, peer_id;  // raw SHA-256 certificate digests
+};
+// Missing or invalid settings fails closed, without falling back to a test key.
+absl::StatusOr<Config> LoadConfig();
+void Run(const Config& cfg, bep::FolderSource& folder, bep::StatusSink& sink,
+         const std::atomic<bool>& stop, std::atomic<int>& state);
+}
+#endif

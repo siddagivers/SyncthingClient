@@ -115,6 +115,7 @@ class ProtoReader {
   bool ReadTag(int* field, int* wire_type) {
     std::uint64_t tag = 0;
     if (!ReadVarint(&tag)) return false;
+    if ((tag >> 3)==0 || (tag >> 3)>0x1fffffff) { ok_=false; return false; }
     *field = static_cast<int>(tag >> 3);
     *wire_type = static_cast<int>(tag & 7);
     return *field > 0;
@@ -129,6 +130,7 @@ class ProtoReader {
         return false;
       }
       std::uint8_t byte = *p_++;
+      if (shift==63 && byte>1) { ok_=false; return false; }
       result |= static_cast<std::uint64_t>(byte & 0x7F) << shift;
       if ((byte & 0x80) == 0) break;
       shift += 7;
@@ -201,3 +203,4 @@ class ProtoReader {
 }  // namespace bep
 
 #endif  // SYMBIAN_SYNC_CLIENT_PROTO_PROTOBUF_H_
+

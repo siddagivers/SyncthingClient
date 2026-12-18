@@ -1,16 +1,7 @@
-// Syncthing BEP interop client for Symbian (Anna/Belle, armv6).
-//
-// Listens on TCP :22000 with TLS 1.3 (ALPN bep/1.0), presents the embedded
-// test certificate, verifies the peer against the embedded Syncthing test
-// certificate, then runs the BEP session state machine (hello,
-// ClusterConfig(secondary), index advertisement, block requests) over the
-// shared proto/ library that is unit-tested and integration-tested against
-// the real Syncthing v2.2.0 on the host.
-//
-// The Syncthing side must be configured with:
-//   device  = the ID shown on screen (SHA-256 of the embedded cert DER)
-//   address = tcp://<phone-ip>:22000
-//   folder  = "symbiantest" shared with that device
+// Native Syncthing BEP client for Symbian Anna/Belle ARMv6. Direct mode uses
+// the explicit WLAN/TCP/TLS client and unique certificate configuration.
+// Legacy inbound test code is retained for reference but is not started when
+// configuration is missing/invalid. See README for the setup steps.
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -44,6 +35,7 @@
 #include <e32base.h>
 #include <es_sock.h>
 #include <in_sock.h>
+#include <f32file.h>
 
 // Open C remains useful for portable local-address detection.
 #include <arpa/inet.h>
@@ -53,6 +45,7 @@
 #include <unistd.h>
 
 #include "embedded/identity.h"
+#include "direct_client.h"
 #include "proto/deviceid.h"
 #include "proto/discovery.h"
 #include "proto/session.h"
@@ -136,84 +129,105 @@ class QueueSink : public bep::StatusSink {
 class SymbianFolderSource : public bep::FolderSource {
  public:
   explicit SymbianFolderSource(std::u16string root) : root_(std::move(root)) {}
-
+  ~SymbianFolderSource() override { AbortReceive(); }
   absl::Status Scan(std::vector<Entry>* out) override {
-    absl::Status status = symbian::api::storage::CreateDirectories(root_);
-    if (!status.ok()) return status;
-    return ScanDir(root_, std::string(), out);
+    auto s=symbian::api::storage::CreateDirectories(root_);if(!s.ok())return s;
+    return ScanDir(root_,"",out);
   }
-
-  absl::StatusOr<std::vector<std::uint8_t>> ReadBlock(
-      const std::string& name, std::uint64_t offset,
-      std::uint32_t size) override {
-    auto file = symbian::api::storage::ReadOnlyFile::Open(ToPath(name));
-    if (!file.ok()) return absl::Status(file.status());
-    absl::StatusOr<std::uint64_t> total = file->Size();
-    if (!total.ok()) return absl::Status(total.status());
-    if (offset >= *total) {
-      return std::vector<std::uint8_t>{};  // past EOF: empty block
+  absl::StatusOr<std::vector<std::uint8_t>> ReadBlock(const std::string& name,std::uint64_t offset,std::uint32_t size) override {
+    auto path=ToPath(name);if(!path.ok())return path.status();
+    auto file=symbian::api::storage::ReadOnlyFile::Open(*path);if(!file.ok())return file.status();
+    auto total=file->Size();if(!total.ok())return total.status();
+    if(offset>*total||size>*total-offset)return absl::DataLossError("file shortened");
+    std::vector<std::uint8_t> buf(size);
+    for(size_t done=0;done<buf.size();){
+      auto len=std::min<size_t>(32768,buf.size()-done);
+      auto r=file->ReadAt(offset+done,std::span<std::byte>(reinterpret_cast<std::byte*>(buf.data()+done),len));
+      if(!r.ok())return r.status();if(!*r||*r>len)return absl::DataLossError("short file read");done+=*r;
     }
-    std::uint64_t want = size;
-    if (offset + want > *total) want = *total - offset;
-    std::vector<std::uint8_t> buf(static_cast<std::size_t>(want));
-    absl::StatusOr<std::size_t> read = file->ReadAt(
-        offset, std::span<std::byte>(reinterpret_cast<std::byte*>(buf.data()),
-                                     buf.size()));
-    if (!read.ok()) return absl::Status(read.status());
-    buf.resize(*read);
     return buf;
   }
-
- private:
-  // "dir/file.txt" -> u"C:\\SyncthingShare\\dir\\file.txt"
-  static std::u16string ToPath(const std::string& name) {
-    std::u16string path = kShareRoot;
-    for (char c : name) {
-      path.push_back(c == '/' ? u'\\' : static_cast<char16_t>(c));
-    }
-    return path;
+  bool CanReceive() const override { return true; }
+  absl::Status LoadState(bep::Index* out) override {
+    auto f=symbian::api::storage::ReadOnlyFile::Open(root_+u".symbian-sync-state");
+    if(!f.ok()){if(f.status().code()==absl::StatusCode::kNotFound)return absl::OkStatus();return f.status();}
+    auto n=f->Size();if(!n.ok())return n.status();if(*n>8*1024*1024)return absl::ResourceExhaustedError("sync state too large");
+    std::string data(static_cast<size_t>(*n),'\0');
+    for(size_t done=0;done<data.size();){auto len=std::min<size_t>(32768,data.size()-done);auto r=f->ReadAt(done,std::span<std::byte>(reinterpret_cast<std::byte*>(data.data()+done),len));if(!r.ok())return r.status();if(!*r||*r>len)return absl::DataLossError("short state read");done+=*r;}
+    bep::ProtoReader reader(data);if(!bep::DecodeIndex(&reader,out))return absl::DataLossError("invalid sync state");return absl::OkStatus();
   }
-
-  absl::Status ScanDir(const std::u16string& dir, const std::string& prefix,
-                       std::vector<Entry>* out) {
-    absl::StatusOr<symbian::api::storage::DirectoryReader> reader =
-        symbian::api::storage::DirectoryReader::Open(dir);
-    if (!reader.ok()) return absl::Status(reader.status());
-    for (;;) {
-      absl::StatusOr<std::optional<symbian::api::storage::DirectoryEntry>>
-          next = reader->Next();
-      if (!next.ok()) return absl::Status(next.status());
-      if (!*next) break;
-      const symbian::api::storage::DirectoryEntry& entry = **next;
-      std::string name = FromUtf16(entry.name);
-      if (entry.is_directory) {
-        // Skip Syncthing internals and hidden/system-looking dirs.
-        if (name == ".stfolder" || name.starts_with(".")) continue;
-        absl::Status status =
-            ScanDir(dir + entry.name + u"\\", prefix + name + "/", out);
-        if (!status.ok()) return status;
-      } else {
-        Entry e;
-        e.name = prefix + name;
-        e.size = entry.size_bytes.value_or(0);
-        e.modified_s = 0;  // File Server entries carry no mtime in this API
-        out->push_back(std::move(e));
-      }
+  absl::Status SaveState(const bep::Index& idx) override {
+    bep::ProtoWriter w;bep::EncodeIndex(&w,idx);if(w.size()>8*1024*1024)return absl::ResourceExhaustedError("sync state too large");
+    auto tmp=root_+u".symbian-sync-state.tmp",dest=root_+u".symbian-sync-state";
+    {auto f=symbian::api::storage::WritableFile::Open(tmp,symbian::api::storage::WriteMode::kReplaceExisting);if(!f.ok())return f.status();
+      for(size_t done=0;done<w.size();){auto len=std::min<size_t>(32768,w.size()-done);auto s=f->WriteAt(done,std::span<const std::byte>(reinterpret_cast<const std::byte*>(w.data().data()+done),len));if(!s.ok())return s;done+=len;}auto s=f->Flush();if(!s.ok())return s;}
+    return Rename(tmp,dest,true);
+  }
+  absl::Status BeginReceive(const bep::FileInfo& f) override {
+    if(incoming_)return absl::FailedPreconditionError("download already active");
+    auto dest=ToPath(f.name);if(!dest.ok())return dest.status();
+    auto dir=dest->substr(0,dest->find_last_of(u'\\')+1);auto s=symbian::api::storage::CreateDirectories(dir);if(!s.ok())return s;
+    temp_=root_+u".symbian-sync-part";
+    auto file=symbian::api::storage::WritableFile::Open(temp_,symbian::api::storage::WriteMode::kReplaceExisting);if(!file.ok()){temp_.clear();return file.status();}
+    incoming_.emplace(std::move(*file));return absl::OkStatus();
+  }
+  absl::Status WriteReceive(std::uint64_t offset,std::string_view data) override {
+    if(!incoming_)return absl::FailedPreconditionError("no active download");
+    for(size_t done=0;done<data.size();){auto n=std::min<size_t>(32768,data.size()-done);auto s=incoming_->WriteAt(offset+done,std::span<const std::byte>(reinterpret_cast<const std::byte*>(data.data()+done),n));if(!s.ok())return s;done+=n;}return absl::OkStatus();
+  }
+  absl::Status CommitReceive(const bep::FileInfo& f,const bep::FileInfo* expected) override {
+    if(!incoming_)return absl::FailedPreconditionError("no active download");
+    auto s=incoming_->Flush();incoming_.reset();if(!s.ok())return s;
+    auto dest=ToPath(f.name);if(!dest.ok())return dest.status();
+    // Refuse to overwrite an unindexed file or a changed local file.
+    bool replace=false;
+    if(expected){
+      auto old=symbian::api::storage::ReadOnlyFile::Open(*dest);if(!old.ok())return old.status();auto n=old->Size();if(!n.ok())return n.status();if(*n!=static_cast<std::uint64_t>(expected->size))return absl::FailedPreconditionError("local file changed during receive");
+      for(auto& block:expected->blocks){if(!block.size)continue;auto bytes=ReadBlock(f.name,block.offset,block.size);if(!bytes.ok())return bytes.status();std::uint8_t digest[32];bep::Sha256Bytes(bytes->data(),bytes->size(),digest);if(block.hash!=std::string(reinterpret_cast<const char*>(digest),32))return absl::FailedPreconditionError("local file changed during receive");}
+      replace=true;
+    }
+    s=Rename(temp_,*dest,replace);if(s.ok())temp_.clear();return s;
+  }
+  void AbortReceive() override {
+    incoming_.reset();if(temp_.empty())return;
+    RFs fs;if(fs.Connect()==KErrNone){(void)fs.Delete(Des(temp_));fs.Close();}temp_.clear();
+  }
+ private:
+  static TPtrC Des(std::u16string_view p){return TPtrC(reinterpret_cast<const TUint16*>(p.data()),static_cast<TInt>(p.size()));}
+  static absl::Status Rename(const std::u16string& src,const std::u16string& dst,bool replace){
+    RFs fs;TInt e=fs.Connect();if(e==KErrNone){e=replace?fs.Replace(Des(src),Des(dst)):fs.Rename(Des(src),Des(dst));if(replace&&e==KErrNotFound)e=fs.Rename(Des(src),Des(dst));fs.Close();}
+    if(e!=KErrNone)return absl::FailedPreconditionError("file rename failed: "+std::to_string(e));return absl::OkStatus();
+  }
+  // Convert canonical UTF-8 rather than destructively substituting '?'.
+  absl::StatusOr<std::u16string> ToPath(const std::string& name) const {
+    std::u16string path=root_;
+    for(size_t i=0;i<name.size();){unsigned c=static_cast<unsigned char>(name[i++]);unsigned cp=c;int more=0;
+      if(c>=0xC2&&c<=0xDF){cp=c&31;more=1;}else if(c>=0xE0&&c<=0xEF){cp=c&15;more=2;}else if(c>=0xF0&&c<=0xF4){cp=c&7;more=3;}else if(c>=128)return absl::InvalidArgumentError("bad UTF-8 name");
+      for(int j=0;j<more;j++){if(i>=name.size())return absl::InvalidArgumentError("bad UTF-8 name");unsigned b=static_cast<unsigned char>(name[i++]);if((b&0xC0)!=0x80)return absl::InvalidArgumentError("bad UTF-8 name");cp=(cp<<6)|(b&63);}
+      if((more==1&&cp<128)||(more==2&&cp<2048)||(more==3&&cp<65536)||cp>0x10FFFF||(cp>=0xD800&&cp<=0xDFFF))return absl::InvalidArgumentError("bad UTF-8 name");
+      if(cp<=0xFFFF)path.push_back(cp=='/'?u'\\':static_cast<char16_t>(cp));else {cp-=0x10000;path.push_back(static_cast<char16_t>(0xD800+(cp>>10)));path.push_back(static_cast<char16_t>(0xDC00+(cp&1023)));}
+    }
+    if(path.size()>256)return absl::InvalidArgumentError("Symbian file path too long");return path;
+  }
+  static std::string FromUtf16(const std::u16string& in){
+    std::string out;for(size_t i=0;i<in.size();++i){unsigned cp=in[i];if(cp>=0xD800&&cp<=0xDBFF&&i+1<in.size()&&in[i+1]>=0xDC00&&in[i+1]<=0xDFFF){cp=0x10000+((cp-0xD800)<<10)+(in[++i]-0xDC00);}else if(cp>=0xD800&&cp<=0xDFFF)return {};
+      if(cp<128)out.push_back(static_cast<char>(cp));else if(cp<2048){out.push_back(static_cast<char>(0xC0|(cp>>6)));out.push_back(static_cast<char>(0x80|(cp&63)));}else if(cp<65536){out.push_back(static_cast<char>(0xE0|(cp>>12)));out.push_back(static_cast<char>(0x80|((cp>>6)&63)));out.push_back(static_cast<char>(0x80|(cp&63)));}else{out.push_back(static_cast<char>(0xF0|(cp>>18)));out.push_back(static_cast<char>(0x80|((cp>>12)&63)));out.push_back(static_cast<char>(0x80|((cp>>6)&63)));out.push_back(static_cast<char>(0x80|(cp&63)));}}
+    return out;
+  }
+  absl::Status ScanDir(const std::u16string& dir,const std::string& prefix,std::vector<Entry>* out){
+    auto reader=symbian::api::storage::DirectoryReader::Open(dir);if(!reader.ok())return reader.status();
+    RFs fs;TInt connect=fs.Connect();if(connect!=KErrNone)return absl::UnavailableError("File Server connect failed");
+    struct Close {RFs& fs;~Close(){fs.Close();}} close{fs};
+    for(;;){auto next=reader->Next();if(!next.ok())return next.status();if(!*next)break;const auto& entry=**next;
+      std::string name=FromUtf16(entry.name);if(name.empty()||name[0]=='.')continue;
+      Entry e;e.name=prefix+name;e.is_directory=entry.is_directory;e.size=entry.size_bytes.value_or(0);
+      auto fullname=dir+entry.name;TEntry native;if(fs.Entry(Des(fullname),native)==KErrNone){TTime epoch(TDateTime(1970,EJanuary,0,0,0,0,0));e.modified_s=native.iModified.MicroSecondsFrom(epoch).Int64()/1000000;}
+      out->push_back(e);if(entry.is_directory){auto s=ScanDir(fullname+u"\\",prefix+name+"/",out);if(!s.ok())return s;}
     }
     return absl::OkStatus();
   }
-
-  static std::string FromUtf16(const std::u16string& in) {
-    std::string out;
-    out.reserve(in.size());
-    for (char16_t c : in) {
-      // ASCII-only mapping, same policy as the UI text adapter.
-      out.push_back(c < 128 ? static_cast<char>(c) : '?');
-    }
-    return out;
-  }
-
-  std::u16string root_;
+  std::u16string root_,temp_;
+  std::optional<symbian::api::storage::WritableFile> incoming_;
 };
 
 // ---- Identity helpers ----------------------------------------------------------
@@ -242,7 +256,11 @@ constexpr absl::Duration kBeaconInterval = absl::Seconds(30);
 
 // Shown in the window header so a screenshot alone proves which build is
 // installed on the phone. Keep in sync with [package] version in symbian.toml.
-constexpr char kBuildTag[] = "v0.4.8";
+constexpr char kBuildTag[] = "v0.5.0";
+// Process-lifetime configuration/state: workers can be completing a native RPC on Exit.
+direct::Config* g_direct=nullptr;
+std::string g_config_error;
+std::atomic<bool> g_stop{false};
 
 class DiscoveryBeacon {
  public:
@@ -432,6 +450,11 @@ class DiscoveryBeacon {
   bool NativeReady() {
     if (native_dead_) return false;
     if (native_open_) return true;
+    if (!timer_open_) {
+      TInt err=timer_.CreateLocal();
+      if(err!=KErrNone){PushStatus("Beacon timer failed: %d",err);return false;}
+      timer_open_=true;
+    }
     const TInt connect_result = server_.Connect();
     if (connect_result != KErrNone) {
       // Transient (server busy / memory); keep the native path and retry.
@@ -484,7 +507,7 @@ class DiscoveryBeacon {
       const TUint32 a = local_inet.Address();
       if (a != 0 && ((a & 0xFF000000u) != 0x7F000000u)) {
         char ipbuf[32];
-        std::snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u",
+        std::snprintf(ipbuf, sizeof(ipbuf), "%lu.%lu.%lu.%lu",
                       (a >> 24) & 0xFF, (a >> 16) & 0xFF, (a >> 8) & 0xFF,
                       a & 0xFF);
         result = ipbuf;
@@ -505,13 +528,14 @@ class DiscoveryBeacon {
   SendResult SendOnceNative(const Target& target, std::uint16_t port,
                             const std::vector<std::uint8_t>& packet,
                             TInt* error) {
-    TInetAddr destination(target.value, port);
-    TPtrC8 data(reinterpret_cast<const std::uint8_t*>(packet.data()),
-                static_cast<TInt>(packet.size()));
+    // A parked native request must never retain stack or temporary buffers.
+    destination_ = TInetAddr(target.value, port);
+    packet_ = packet;
+    data_.Set(packet_.data(),static_cast<TInt>(packet_.size()));
     send_status_ = KRequestPending;
     timer_status_ = KRequestPending;
     timer_.After(timer_status_, kSendDeadlineMicros);
-    socket_.SendTo(data, destination, 0, send_status_);
+    socket_.SendTo(data_, destination_, 0, send_status_);
     User::WaitForRequest(send_status_, timer_status_);
     if (send_status_ == KRequestPending) {
       // Deadline fired first: try to cancel the parked send.
@@ -694,6 +718,10 @@ class DiscoveryBeacon {
   RSocketServ server_;
   RSocket socket_;
   RTimer timer_;
+  bool timer_open_ = false;
+  TInetAddr destination_;
+  std::vector<std::uint8_t> packet_;
+  TPtrC8 data_;
   TRequestStatus send_status_;
   TRequestStatus timer_status_;
 };
@@ -711,7 +739,7 @@ class TlsStreamAdapter : public bep::ByteStream {
       : stream_(stream) {}
   absl::StatusOr<std::size_t> Read(std::span<std::uint8_t> out,
                                    absl::Time deadline) override {
-    return stream_.Read(out, deadline);
+    return stream_.Read(out.first(std::min<size_t>(out.size(),32768)), deadline);
   }
   absl::Status Write(std::span<const std::uint8_t> data,
                      absl::Time deadline) override {
@@ -957,7 +985,7 @@ void Draw(CWindowGc* absl_nonnull gc, CFont* absl_nonnull font, TSize size,
   const int available = size.iHeight - footer - first_line;
   const int spacing = available / 8 < 24 ? available / 8 : 24;
   const int line_height = spacing < 11 ? 11 : spacing;
-  const int capacity = available / line_height + 1;
+  const int capacity = std::max(0, available / line_height + 1);
   // Wrap log lines at the measured window width (16 px margin each side) so
   // nothing is ever clipped at the right edge of the screen.
   std::vector<std::string> wrapped;
@@ -976,11 +1004,15 @@ void Draw(CWindowGc* absl_nonnull gc, CFont* absl_nonnull font, TSize size,
     Text(gc, id_line, 16, y);
     y += id_step;
   }
-  Text(gc, std::string("Serving folder \"") + kFolderId + "\"", 16, y);
+  Text(gc, std::string("Folder: ") + (g_direct ? g_direct->folder : kFolderId), 16, y);
   y += id_step;
   const int lstate = g_listener_state.load();
   std::string status;
-  if (lstate == 2) {
+  if (!g_config_error.empty()) {
+    status = "CONFIG ERROR - see log";
+  } else if (g_direct) {
+    status = lstate == 3 ? "BEP connected" : lstate == 2 ? "Connection failed - retrying" : lstate == 1 ? "TCP/TLS connecting" : "Starting WLAN";
+  } else if (lstate == 2) {
     status = "LISTENER FAILED - port busy?";
   } else if (lstate == 0) {
     status = "Starting listener...";
@@ -991,7 +1023,7 @@ void Draw(CWindowGc* absl_nonnull gc, CFont* absl_nonnull font, TSize size,
   Text(gc, status, 16, y);
   y += id_step;
   const std::string ip = CurrentIpSnapshot();
-  Text(gc, ip.empty() ? "IP: none - Wi-Fi down?" : "IP: " + ip, 16, y);
+  Text(gc, g_direct ? "Server: " + g_direct->host + ":" + std::to_string(g_direct->port) : ip.empty() ? "IP: none - Wi-Fi down?" : "IP: " + ip, 16, y);
   for (int i = start; i < count; ++i) {
     Text(gc, wrapped[static_cast<std::size_t>(i)], 16,
          first_line + (i - start) * line_height);
@@ -1033,27 +1065,26 @@ TInt RunWindow(RWsSession* absl_nonnull session,
     return result;
   }
 
-  std::string device_id = bep::DeviceIdString(digest);
+  std::string device_id = g_config_error.empty()?bep::DeviceIdString(digest):"Not configured";
   std::vector<std::string> lines;
-  std::atomic<bool> stop_flag{false};
-
-  symbian::concurrency::WorkerExecutor worker;
-  // PostFiber returns a Task (Future<Unit>), not a Status. With a single
-  // fiber and the default admission limit, posting cannot fail here;
-  // worker.Close() below joins the fiber.
-  (void)worker.PostFiber(
-      [&]() { RunListener(queue, stop_flag, digest); }, 256 * 1024);
-
-  // The discovery beacon gets its own worker thread, deliberately leaked at
-  // shutdown: on emulators whose esock server never completes a UDP sendto
-  // RPC the beacon fiber can park forever, and joining it would hang the
-  // Exit path. Close() stops new work without blocking the event thread;
-  // on real hardware the fiber finishes within milliseconds of the stop
-  // flag and the leaked executor is reclaimed with the process anyway.
-  symbian::concurrency::WorkerExecutor* beacon_worker =
-      new symbian::concurrency::WorkerExecutor();
-  (void)beacon_worker->PostFiber(
-      [&]() { RunBeaconLoop(queue, stop_flag, digest); }, 128 * 1024);
+  // Static lifetime is essential: Close() is not a join, and the native
+  // emulator can park a request indefinitely. Process exit reclaims handles.
+  auto* worker = new symbian::concurrency::WorkerExecutor();
+  auto* beacon_worker = new symbian::concurrency::WorkerExecutor();
+  if (!g_config_error.empty()) {
+    queue->Push(g_config_error);
+  } else if (g_direct) {
+    queue->Push("Direct WLAN mode (no broadcast needed)");
+    (void)worker->PostFiber([queue]() {
+      QueueSink sink(queue);
+      SymbianFolderSource source(kShareRoot);
+      direct::Run(*g_direct, source, sink, g_stop, g_listener_state);
+    }, 256 * 1024);
+  } else {
+    queue->Push("Demo mode: add C:\\SyncthingConfig\\settings.txt for direct connection");
+    (void)worker->PostFiber([queue,digest]() {RunListener(queue,g_stop,digest);},256*1024);
+    (void)beacon_worker->PostFiber([queue,digest]() {RunBeaconLoop(queue,g_stop,digest);},128*1024);
+  }
 
   symbian::concurrency::EventExecutor executor;
   absl::Status dispatch_status;
@@ -1061,8 +1092,8 @@ TInt RunWindow(RWsSession* absl_nonnull session,
   unsigned int generation = 0;
   const absl::Status opened = executor.Open();
   if (!opened.ok()) {
-    stop_flag.store(true);
-    worker.Close();
+    g_stop.store(true);
+    worker->Close();
     window.Close();
     group.Close();
     screen->ReleaseFont(font);
@@ -1125,7 +1156,12 @@ TInt RunWindow(RWsSession* absl_nonnull session,
         window.Invalidate();
       }
     }
-    if (events == KRequestPending && redraws == KRequestPending) {
+    if (polls > 0) {
+      // Schedule the next poll even when no new log lines were received.
+      window.Invalidate();
+      schedule_poll();
+    }
+    if (events == KRequestPending && redraws == KRequestPending && polls == 0) {
       executor.Park();
     }
     if (events != KRequestPending) {
@@ -1216,9 +1252,9 @@ TInt RunWindow(RWsSession* absl_nonnull session,
   }
   cancel_tasks();
   executor.Close();
-  stop_flag.store(true);
+  g_stop.store(true);
   beacon_worker->Close();  // no join: a parked beacon fiber must not block exit
-  worker.Close();  // waits for the listener fiber to notice the stop flag
+  worker->Close();  // no blocking join; process exit closes native requests
   window.Close();
   group.Close();
   session->Flush();
@@ -1233,7 +1269,14 @@ int main() {
   // because the leaked beacon worker may still touch it after RunWindow
   // returns (EKA2L1 parks UDP sends; see RunBeaconLoop).
   static std::uint8_t digest[32];
-  bep::Sha256Bytes(embedded::kPhoneDer, embedded::kPhoneDerLen, digest);
+  auto config=direct::LoadConfig();
+  if (config.ok()) {
+    g_direct=new direct::Config(std::move(*config));
+    std::memcpy(digest,g_direct->local_id.data(),32);
+  } else {
+    g_config_error=config.status().code()==absl::StatusCode::kNotFound ? "Setup: copy C:\\SyncthingConfig\\settings.txt and certificates" : "Configuration: "+std::string(config.status().message());
+    bep::Sha256Bytes(embedded::kPhoneDer, embedded::kPhoneDerLen, digest);
+  }
 
   RWsSession session;
   TInt result = session.Connect();
@@ -1257,3 +1300,4 @@ int main() {
   session.Close();
   return result;
 }
+

@@ -6,6 +6,7 @@ include(SymbianApp)
 # plus the Symbian UI/listener/TLS glue.
 symbian_add_executable(syncthing_client
   app.cc
+  direct_client.cc
   symbian_entropy.cc
   proto/sha256.cc
   proto/deviceid.cc
@@ -36,6 +37,16 @@ target_link_libraries(syncthing_client PRIVATE
   Symbian::Tls           # esock/insock + vendored Mbed TLS 1.3
   Symbian::Storage)      # File Server access for the shared folder
 
+# Direct TLS uses the exact Mbed TLS port configuration used for its archives.
+foreach(dll IN ITEMS random commdb)
+  add_library(syncthing_${dll} SHARED IMPORTED)
+  set_target_properties(syncthing_${dll} PROPERTIES IMPORTED_LOCATION
+    "${SYMBIAN_SDK_PREFIX}/proxies/${dll}/${dll}.dso")
+  target_link_libraries(syncthing_client PRIVATE syncthing_${dll})
+endforeach()
+set_source_files_properties(direct_client.cc PROPERTIES COMPILE_OPTIONS "-idirafter;${SYMBIAN_SDK_PREFIX}/include/native")
+set_source_files_properties(direct_client.cc PROPERTIES COMPILE_DEFINITIONS
+  "MBEDTLS_STATIC;MBEDTLS_USER_CONFIG_FILE=\"symbian_mbedtls/config.h\";MBEDTLS_SSL_PROTO_TLS1_3;SYMBIAN_MBEDTLS_GUEST=1")
 target_compile_definitions(syncthing_client PRIVATE
   SYMBIAN_ENABLE_ABSEIL_STATUS=1 SYMBIAN_ENABLE_TIMER_TASKS=1)
 
@@ -44,3 +55,4 @@ target_include_directories(syncthing_client PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}
 set(modern_cpp "${SYMBIAN_SDK_PREFIX}/cmake/modern_cpp.h")
 target_compile_options(syncthing_client PRIVATE
   "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${modern_cpp}\">")
+

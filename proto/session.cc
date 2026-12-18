@@ -1,6 +1,8 @@
 #include "proto/session.h"
 
 #include <chrono>
+#include <algorithm>
+#include <limits>
 #include <cstring>
 
 #include "proto/deviceid.h"
@@ -28,19 +30,15 @@ Session::Session(ByteStream& io, StatusSink& sink, FolderSource& folder,
     : io_(io), sink_(sink), folder_(folder), config_(config) {}
 
 bool Session::IsValidName(const std::string& name) {
-  if (name.empty() || name == "." || name == "..") return false;
-  if (name.front() == '/' || name.front() == '\\') return false;
-  if (name.find('\\') != std::string::npos) return false;
-  // No "." or ".." path components and no trailing slash.
-  std::size_t pos = 0;
-  while (pos < name.size()) {
-    std::size_t next = name.find('/', pos);
-    std::string part = name.substr(
-        pos, next == std::string::npos ? std::string::npos : next - pos);
-    if (part == "." || part == "..") return false;
-    if (part.empty()) return false;  // "//" or trailing "/"
-    if (next == std::string::npos) break;
-    pos = next + 1;
+  if (name.empty() || name.size()>768 || name.front()=='/' || name.back()=='/') return false;
+  for (unsigned char c:name) if(c<32 || c==127 || c=='\\' || c==':' || c=='*' || c=='?' || c=='"' || c=='<' || c=='>' || c=='|') return false;
+  std::size_t pos=0;
+  while(pos<name.size()) {
+    auto next=name.find('/',pos);
+    auto part=name.substr(pos,next==std::string::npos?next:next-pos);
+    if(part.empty() || part=="." || part==".." || part.back()==' ' || part.back()=='.' || part.front()=='.') return false;
+    if(next==std::string::npos)break;
+    pos=next+1;
   }
   return true;
 }
@@ -98,83 +96,167 @@ absl::Status Session::ExchangeHello() {
                   absl::Now() + config_.handshake_timeout);
   if (!s.ok()) return s;
   sink_.OnLine("Sent ClusterConfig (primary): folder=" + config_.folder_id);
-  return absl::OkStatus();
+  // Wait for the peer's primary folder configuration before advertising our
+  // index. A proto3 omitted message type is ClusterConfig (zero), not Ping.
+  const auto deadline=absl::Now()+config_.handshake_timeout;
+  for(;;){
+    int type=0,compression=0;std::string payload;
+    s=ReceiveMessage(io_,&type,&compression,&payload,deadline);if(!s.ok())return s;
+    if(type==kMsgPing)continue;
+    if(type==kMsgClose){CloseMessage close;ProtoReader r(payload);DecodeClose(&r,&close);return absl::UnavailableError("peer closed during ClusterConfig: "+close.reason);}
+    if(type!=kMsgClusterConfig)return absl::FailedPreconditionError("peer sent data before ClusterConfig");
+    ProtoReader r(payload);bool secondary=false,shared=false;int field=0,wire=0;
+    while(!r.Done()&&r.ReadTag(&field,&wire)){
+      if(field==2&&wire==kWireVarint){std::uint64_t v=0;if(!r.ReadVarint(&v))break;secondary=v!=0;}
+      else if(field==1&&wire==kWireBytes){std::string data;if(!r.ReadBytes(&data))break;ProtoReader folder(data);std::string id;bool local=false,peer=false;int f=0,w=0;
+        while(!folder.Done()&&folder.ReadTag(&f,&w)){
+          if(f==1&&w==kWireBytes){if(!folder.ReadBytes(&id))break;}
+          else if(f==16&&w==kWireBytes){std::string bytes;if(!folder.ReadBytes(&bytes))break;ProtoReader dev(bytes);int d=0,t=0;while(!dev.Done()&&dev.ReadTag(&d,&t)){if(d==1&&t==kWireBytes){std::string device;if(!dev.ReadBytes(&device))break;local|=device==config_.local_device_id;peer|=device==config_.peer_device_id;}else if(!dev.SkipField(t))break;}if(!dev.ok())return absl::DataLossError("malformed peer device config");}
+          else if(!folder.SkipField(w))break;
+        }
+        if(!folder.ok())return absl::DataLossError("malformed peer folder config");
+        shared|=(id==config_.folder_id&&local&&peer);
+      }else if(!r.SkipField(wire))break;
+    }
+    if(!r.ok())return absl::DataLossError("malformed peer ClusterConfig");
+    if(secondary)continue;
+    if(!shared)return absl::FailedPreconditionError("folder not shared with both device IDs: "+config_.folder_id);
+    sink_.OnLine("Peer ClusterConfig confirmed: "+config_.folder_id);
+    return absl::OkStatus();
+  }
 }
 
-absl::Status Session::AdvertiseIndex() {
+namespace {
+// Return 1 if a dominates b, -1 if b dominates a, 0 if equal, 2 if concurrent.
+int VersionCompare(const VersionVector& a,const VersionVector& b){
+  std::map<std::uint64_t,std::uint64_t> aa,bb;
+  for(auto c:a.counters)aa[c.id]=std::max(aa[c.id],c.value);
+  for(auto c:b.counters)bb[c.id]=std::max(bb[c.id],c.value);
+  bool greater=false,less=false;
+  for(auto [id,v]:aa){greater|=v>bb[id];less|=v<bb[id];}
+  for(auto [id,v]:bb)less|=v>aa[id];
+  return greater&&less?2:greater?1:less?-1:0;
+}
+bool SameBlocks(const FileInfo& a,const FileInfo& b){
+  if(a.type!=b.type||a.size!=b.size||a.blocks.size()!=b.blocks.size())return false;
+  for(size_t i=0;i<a.blocks.size();++i)if(a.blocks[i].hash!=b.blocks[i].hash||a.blocks[i].size!=b.blocks[i].size||a.blocks[i].offset!=b.blocks[i].offset)return false;
+  return true;
+}
+void Increment(VersionVector& v,std::uint64_t id,std::int64_t sec){
+  for(auto& c:v.counters)if(c.id==id){if(c.value<std::numeric_limits<std::uint64_t>::max())++c.value; return;}
+  v.counters.push_back({id,static_cast<std::uint64_t>(std::max<std::int64_t>(1,sec))});
+  std::sort(v.counters.begin(),v.counters.end(),[](auto a,auto b){return a.id<b.id;});
+}
+}
+absl::Status Session::SaveState(){
+  Index state;state.folder=config_.folder_id+":"+config_.local_device_id;
+  for(const auto& [name,f]:local_)state.files.push_back(f);
+  return folder_.SaveState(state);
+}
+absl::Status Session::AdvertiseIndex(bool initial){
   std::vector<FolderSource::Entry> scanned;
-  absl::Status s = folder_.Scan(&scanned);
-  if (!s.ok()) {
-    sink_.OnLine("Folder scan failed: " + std::string(s.message()));
-    stats_.last_error = std::string(s.message());
-    return s;
-  }
-
-  entries_.clear();
-  Index idx;
-  idx.folder = config_.folder_id;
-  std::int64_t sequence = 0;
-  for (const FolderSource::Entry& e : scanned) {
-    if (!IsValidName(e.name)) {
-      sink_.OnLine("Skipping invalid name: " + e.name);
-      continue;
+  auto s=folder_.Scan(&scanned);if(!s.ok())return s;
+  Index idx;idx.folder=config_.folder_id;
+  auto previous_sequence=sequence_;
+  std::map<std::string,FolderSource::Entry> current_entries;
+  std::map<std::string,FileInfo> fresh;
+  for(const auto& e:scanned){
+    if(!IsValidName(e.name)||e.size<0)continue;
+    FileInfo f;f.name=e.name;f.type=e.is_directory?1:0;f.size=e.is_directory?0:e.size;
+    f.modified_s=e.modified_s;f.permissions=e.is_directory?0755:config_.permissions;f.no_permissions=true;
+    auto old=local_.find(e.name);
+    f.block_size=static_cast<int>(config_.block_size);
+    if(f.size==0&&!e.is_directory){BlockInfo empty;std::uint8_t digest[32];Sha256String("",digest);empty.hash.assign(reinterpret_cast<const char*>(digest),32);f.blocks.push_back(std::move(empty));}
+    if(old!=local_.end()&&old->second.block_size>0&&static_cast<unsigned>(old->second.block_size)<=config_.max_request_size)f.block_size=old->second.block_size;
+    for(std::uint64_t off=0;off<static_cast<std::uint64_t>(f.size);){
+      auto want=static_cast<std::uint32_t>(std::min<std::uint64_t>(f.block_size,f.size-off));
+      auto data=folder_.ReadBlock(e.name,off,want);
+      if(!data.ok())return data.status();
+      if(data->size()!=want)return absl::DataLossError("short read during scan: "+e.name);
+      std::uint8_t digest[32];Sha256Bytes(data->data(),data->size(),digest);
+      BlockInfo block;block.offset=off;block.size=want;block.hash.assign(reinterpret_cast<const char*>(digest),32);f.blocks.push_back(std::move(block));off+=want;++stats_.blocks_computed;
     }
-    entries_[e.name] = e;
-
-    FileInfo f;
-    f.name = e.name;
-    f.type = 0;  // file
-    f.size = e.size;
-    f.modified_s = e.modified_s;
-    f.block_size = static_cast<std::int32_t>(config_.block_size);
-    f.permissions = config_.permissions;
-    f.sequence = ++sequence;
-    // Version vector: one counter, our device ID's short form, value seeded
-    // with the file mtime so later updates from either side can win.
-    Counter c;
-    c.id = config_.version_counter_id;
-    c.value = static_cast<std::uint64_t>(e.modified_s > 0 ? e.modified_s : 1);
-    f.version.counters.push_back(c);
-
-    // Compute block list with SHA-256 hashes.
-    for (std::uint64_t offset = 0; offset < static_cast<std::uint64_t>(e.size);) {
-      std::uint32_t want = config_.block_size;
-      std::uint64_t left = static_cast<std::uint64_t>(e.size) - offset;
-      if (left < want) want = static_cast<std::uint32_t>(left);
-      absl::StatusOr<std::vector<std::uint8_t>> block =
-          folder_.ReadBlock(e.name, offset, want);
-      if (!block.ok()) {
-        sink_.OnLine("Read failed for " + e.name + ": " +
-                     std::string(block.status().message()));
-        return block.status();
-      }
-      BlockInfo bi;
-      std::uint8_t digest[32];
-      Sha256Bytes(block->data(), block->size(), digest);
-      bi.hash.assign(reinterpret_cast<const char*>(digest), 32);
-      bi.offset = static_cast<std::int64_t>(offset);
-      bi.size = static_cast<std::int32_t>(block->size());
-      f.blocks.push_back(bi);
-      ++stats_.blocks_computed;
-      offset += block->size();
-    }
-
-    idx.files.push_back(std::move(f));
-    stats_.bytes_indexed += e.size;
+    bool unchanged=old!=local_.end()&&SameBlocks(f,old->second);
+    if(old!=local_.end())f.version=old->second.version;
+    if(unchanged){f.modified_s=old->second.modified_s;f.modified_ns=old->second.modified_ns;f.modified_by=old->second.modified_by;f.sequence=old->second.sequence;}
+    else {Increment(f.version,config_.version_counter_id,e.modified_s?e.modified_s:NowSeconds());f.modified_by=config_.version_counter_id;}
+    if(initial||!unchanged){f.sequence=++sequence_;idx.files.push_back(f);}
+    fresh.emplace(e.name,f);current_entries.emplace(e.name,e);
   }
-  idx.last_sequence = sequence;
-  stats_.files_indexed = static_cast<int>(idx.files.size());
+  // No explicit tombstones in this experimental client. Preserve metadata
+  // for temporarily unavailable files.
+  for(auto& [name,f]:local_)if(!fresh.count(name))fresh.emplace(name,f);
+  local_=std::move(fresh);entries_=std::move(current_entries);
+  s=SaveState();if(!s.ok())return s;
+  if(!initial&&idx.files.empty())return absl::OkStatus();
+  idx.last_sequence=sequence_;ProtoWriter w;
+  if(initial)EncodeIndex(&w,idx);else {IndexUpdate update;update.folder=idx.folder;update.files=std::move(idx.files);update.last_sequence=sequence_;update.prev_sequence=previous_sequence;EncodeIndexUpdate(&w,update);}
+  s=SendMessage(io_,initial?kMsgIndex:kMsgIndexUpdate,w.data(),absl::Now()+config_.idle_timeout);
+  if(s.ok())sink_.OnLine(initial?"Sent index: folder="+config_.folder_id+", "+std::to_string(entries_.size())+" files":"Sent local index update");
+  stats_.files_indexed=static_cast<int>(entries_.size());stats_.bytes_indexed=0;for(auto& [name,e]:entries_)stats_.bytes_indexed+=e.size;
+  return s;
+}
 
-  ProtoWriter w;
-  EncodeIndex(&w, idx);
-  s = SendMessage(io_, kMsgIndex, w.data(), absl::Now() + config_.idle_timeout);
-  if (!s.ok()) return s;
-
-  sink_.OnLine("Sent index: folder=" + config_.folder_id + ", " +
-               std::to_string(idx.files.size()) + " files, " +
-               std::to_string(stats_.blocks_computed) + " blocks, " +
-               std::to_string(stats_.bytes_indexed) + " bytes");
+absl::Status Session::QueueRemote(const std::string& folder,const std::vector<FileInfo>& files){
+  if(!folder_.CanReceive()||folder!=config_.folder_id)return absl::OkStatus();
+  for(const auto& f:files){
+    if(f.deleted||f.invalid){pending_.erase(f.name);continue;}
+    if(f.deleted||f.invalid||!IsValidName(f.name)||f.type!=0||f.size<0||f.size>0x7fffffff||f.version.counters.empty())continue;
+    std::int64_t total=0;bool valid=true;
+    for(const auto& b:f.blocks){
+      if(b.size==0&&f.size==0&&b.offset==0&&f.blocks.size()==1){std::uint8_t digest[32];Sha256String("",digest);if(b.hash!=std::string(reinterpret_cast<const char*>(digest),32))valid=false;continue;}
+      if(b.offset!=total||b.size<=0||static_cast<unsigned>(b.size)>config_.max_request_size||b.hash.size()!=32||b.size>f.size-total){valid=false;break;}total+=b.size;
+    }
+    if(!valid||total!=f.size){sink_.OnLine("Invalid/unsupported remote blocks: "+f.name);continue;}
+    auto old=local_.find(f.name);
+    if(old!=local_.end()&&entries_.count(f.name)){
+      auto relation=VersionCompare(f.version,old->second.version);
+      if(relation==2){sink_.OnLine("Conflict (kept local): "+f.name);continue;}
+      if(relation<=0)continue;
+    }
+    pending_[f.name]=f;
+  }
+  return NextDownload();
+}
+absl::Status Session::NextDownload(){
+  if(receiving_)return absl::OkStatus();
+  while(!pending_.empty()){
+    auto it=pending_.begin();receiving_=std::move(it->second);pending_.erase(it);next_block_=0;
+    auto local=local_.find(receiving_->name);
+    if(local!=local_.end()&&entries_.count(receiving_->name)&&VersionCompare(receiving_->version,local->second.version)!=1){receiving_.reset();continue;}
+    auto s=folder_.BeginReceive(*receiving_);
+    if(!s.ok()){sink_.OnLine("Download open failed: "+std::string(s.message()));folder_.AbortReceive();receiving_.reset();continue;}
+    sink_.OnLine("Receiving: "+receiving_->name);
+    if(receiving_->size==0){s=CommitDownload();if(!s.ok())return s;continue;}
+    const auto& b=receiving_->blocks[0];Request req;req.id=++request_id_;req.folder=config_.folder_id;req.name=receiving_->name;req.offset=b.offset;req.size=b.size;req.hash=b.hash;req.block_no=0;
+    ProtoWriter w;EncodeRequest(&w,req);return SendMessage(io_,kMsgRequest,w.data(),absl::Now()+config_.idle_timeout);
+  }
   return absl::OkStatus();
+}
+absl::Status Session::CommitDownload(){
+  FileInfo f=std::move(*receiving_);receiving_.reset();
+  auto old=local_.find(f.name);const FileInfo* expected=old!=local_.end()&&entries_.count(f.name)?&old->second:nullptr;
+  auto s=folder_.CommitReceive(f,expected);
+  if(!s.ok()){folder_.AbortReceive();sink_.OnLine("Receive commit failed: "+std::string(s.message()));return absl::OkStatus();}
+  f.sequence=++sequence_;f.no_permissions=true;
+  local_[f.name]=f;FolderSource::Entry e;e.name=f.name;e.size=f.size;e.modified_s=f.modified_s;entries_[f.name]=e;
+  ++stats_.files_received;stats_.bytes_received+=f.size;
+  s=SaveState();if(!s.ok())return s;
+  IndexUpdate idx;idx.folder=config_.folder_id;idx.prev_sequence=sequence_-1;idx.last_sequence=sequence_;idx.files.push_back(f);ProtoWriter w;EncodeIndexUpdate(&w,idx);
+  s=SendMessage(io_,kMsgIndexUpdate,w.data(),absl::Now()+config_.idle_timeout);
+  if(s.ok())sink_.OnLine("Received and verified: "+f.name);
+  return s;
+}
+absl::Status Session::HandleResponse(const Response& response){
+  if(!receiving_||response.id!=request_id_)return absl::OkStatus();
+  const auto& b=receiving_->blocks[next_block_];std::uint8_t digest[32];Sha256String(response.data,digest);
+  if(response.code!=kErrorNoError||response.data.size()!=static_cast<size_t>(b.size)||b.hash!=std::string(reinterpret_cast<const char*>(digest),32)){
+    sink_.OnLine("Rejected corrupt or failed block: "+receiving_->name);folder_.AbortReceive();receiving_.reset();return NextDownload();
+  }
+  auto s=folder_.WriteReceive(b.offset,response.data);
+  if(!s.ok()){sink_.OnLine("Download write failed: "+std::string(s.message()));folder_.AbortReceive();receiving_.reset();return NextDownload();}
+  if(++next_block_>=receiving_->blocks.size()){s=CommitDownload();if(!s.ok())return s;return NextDownload();}
+  const auto& next=receiving_->blocks[next_block_];Request req;req.id=++request_id_;req.folder=config_.folder_id;req.name=receiving_->name;req.size=next.size;req.offset=next.offset;req.hash=next.hash;req.block_no=static_cast<int>(next_block_);ProtoWriter w;EncodeRequest(&w,req);return SendMessage(io_,kMsgRequest,w.data(),absl::Now()+config_.idle_timeout);
 }
 
 absl::Status Session::HandleRequest(const Request& req) {
@@ -194,7 +276,7 @@ absl::Status Session::HandleRequest(const Request& req) {
              static_cast<std::uint32_t>(req.size) > config_.max_request_size) {
     sink_.OnLine("Request size out of range: " + std::to_string(req.size));
     resp.code = kErrorGeneric;
-  } else if (req.offset < 0) {
+  } else if (req.offset < 0 || entries_.at(req.name).is_directory || req.offset>entries_.at(req.name).size || req.size>entries_.at(req.name).size-req.offset) {
     resp.code = kErrorGeneric;
   } else {
     absl::StatusOr<std::vector<std::uint8_t>> data = folder_.ReadBlock(
@@ -204,6 +286,8 @@ absl::Status Session::HandleRequest(const Request& req) {
       sink_.OnLine("Read failed for " + req.name + ": " +
                    std::string(data.status().message()));
       resp.code = kErrorGeneric;
+    } else if (data->size()!=static_cast<size_t>(req.size)) {
+      resp.code=kErrorInvalidFile;
     } else if (!req.hash.empty()) {
       std::uint8_t digest[32];
       Sha256Bytes(data->data(), data->size(), digest);
@@ -254,7 +338,7 @@ absl::Status Session::HandleMessage(int type, const std::string& payload) {
       }
       sink_.OnLine("Peer index: folder=" + idx.folder + ", " +
                    std::to_string(idx.files.size()) + " files");
-      return absl::OkStatus();
+      return QueueRemote(idx.folder,idx.files);
     }
     case kMsgIndexUpdate: {
       ProtoReader r(payload);
@@ -264,7 +348,7 @@ absl::Status Session::HandleMessage(int type, const std::string& payload) {
       }
       sink_.OnLine("Peer index update: folder=" + idx.folder + ", " +
                    std::to_string(idx.files.size()) + " files");
-      return absl::OkStatus();
+      return QueueRemote(idx.folder,idx.files);
     }
     case kMsgRequest: {
       ProtoReader r(payload);
@@ -280,16 +364,11 @@ absl::Status Session::HandleMessage(int type, const std::string& payload) {
       if (!DecodeResponse(&r, &resp)) {
         return absl::InvalidArgumentError("bad Response message");
       }
-      sink_.OnLine("Peer response #" + std::to_string(resp.id) + ": " +
-                   std::to_string(resp.data.size()) + " bytes, code " +
-                   std::to_string(resp.code));
+      return HandleResponse(resp);
+    }
+    case kMsgPing:
+      // Ping is a notification, not a ping-pong request.
       return absl::OkStatus();
-    }
-    case kMsgPing: {
-      ProtoWriter w;  // empty Ping
-      return SendMessage(io_, kMsgPing, w.data(),
-                         absl::Now() + config_.idle_timeout);
-    }
     case kMsgClose: {
       ProtoReader r(payload);
       CloseMessage msg;
@@ -297,7 +376,8 @@ absl::Status Session::HandleMessage(int type, const std::string& payload) {
       sink_.OnLine("Peer closed: " +
                    (msg.reason.empty() ? std::string("(no reason)")
                                        : msg.reason));
-      return absl::Status(absl::StatusCode::kOk, "peer closed");
+      peer_closed_=true;
+      return absl::OkStatus();
     }
     case kMsgClusterConfig:
       sink_.OnLine("Peer sent ClusterConfig (ignored)");
@@ -326,80 +406,31 @@ absl::Status Session::Run() {
     return s;
   }
 
-  // Advertise our folder. A scan failure is not fatal: the peer may still
-  // ping/close, and we keep the connection for observability.
-  absl::Status index_status = AdvertiseIndex();
-
-  auto last_activity = absl::Now();
-  auto next_ping = absl::Now() + config_.ping_interval;
-
-  for (;;) {
-    absl::Time now = absl::Now();
-    if (absl::Now() - last_activity >= config_.idle_timeout) {
-      sink_.OnLine("Idle timeout, closing");
-      CloseMessage msg;
-      msg.reason = "idle timeout";
-      ProtoWriter w;
-      EncodeClose(&w, msg);
-      absl::Status close_status =
-          SendMessage(io_, kMsgClose, w.data(), absl::Now() + absl::Seconds(10));
-      (void)close_status;
-      return absl::Status(absl::StatusCode::kDeadlineExceeded, "idle timeout");
+  struct Cleanup { FolderSource& folder; ~Cleanup(){folder.AbortReceive();} } cleanup{folder_};
+  Index saved;
+  s=folder_.LoadState(&saved);if(!s.ok())return s;
+  if(saved.folder==config_.folder_id+":"+config_.local_device_id)for(auto& f:saved.files)if(IsValidName(f.name))local_[f.name]=std::move(f);
+  s=AdvertiseIndex();if(!s.ok())return s;
+  auto last_activity=absl::Now();
+  auto next_ping=last_activity+config_.ping_interval;
+  auto next_scan=last_activity+absl::Seconds(60);
+  for(;;){
+    auto now=absl::Now();
+    if(now-last_activity>=config_.idle_timeout)return absl::DeadlineExceededError("BEP idle timeout");
+    if(now>=next_scan && !receiving_){s=AdvertiseIndex(false);if(!s.ok())return s;next_scan=absl::Now()+absl::Seconds(60);}
+    if(now>=next_ping){ProtoWriter w;s=SendMessage(io_,kMsgPing,w.data(),absl::Now()+absl::Seconds(30));if(!s.ok())return s;++stats_.pings_sent;next_ping=absl::Now()+config_.ping_interval;}
+    absl::Time deadline=std::min(next_ping,last_activity+config_.idle_timeout);
+    if(!receiving_)deadline=std::min(deadline,next_scan);
+    int type=0,compression=0;std::string payload;
+    s=ReceiveMessage(io_,&type,&compression,&payload,deadline);
+    if(!s.ok()){
+      if(s.code()==absl::StatusCode::kDeadlineExceeded)continue;
+      stats_.last_error=std::string(s.message());return s;
     }
-
-    absl::Time deadline = next_ping;
-    if (deadline - absl::Now() > config_.idle_timeout) {
-      deadline = absl::Now() + config_.idle_timeout;
-    }
-
-    int type = 0;
-    int compression = 0;
-    std::string payload;
-    s = ReceiveMessage(io_, &type, &compression, &payload, deadline);
-    now = absl::Now();
-
-    if (!s.ok()) {
-      if (s.code() == absl::StatusCode::kDeadlineExceeded) {
-        // Time to ping (or the idle timeout hit inside ReceiveMessage).
-        if (now - last_activity >= config_.idle_timeout) {
-          sink_.OnLine("Idle timeout, closing");
-          return absl::Status(absl::StatusCode::kDeadlineExceeded,
-                              "idle timeout");
-        }
-        ProtoWriter w;  // empty Ping
-        absl::Status ps =
-            SendMessage(io_, kMsgPing, w.data(), now + absl::Seconds(30));
-        ++stats_.pings_sent;
-        if (!ps.ok()) {
-          stats_.last_error = std::string(ps.message());
-          return ps;
-        }
-        next_ping = now + config_.ping_interval;
-        continue;
-      }
-      stats_.last_error = std::string(s.message());
-      sink_.OnLine("Session error: " + std::string(s.message()));
-      return s;
-    }
-
-    last_activity = now;
-    s = HandleMessage(type, payload);
-    if (!s.ok()) {
-      if (s.code() == absl::StatusCode::kOk &&
-          s.message() == "peer closed") {
-        sink_.OnLine("Session complete: requests=" +
-                     std::to_string(stats_.requests_served) + ", served=" +
-                     std::to_string(stats_.bytes_served) + " bytes");
-        return absl::OkStatus();
-      }
-      stats_.last_error = std::string(s.message());
-      sink_.OnLine("Session error: " + std::string(s.message()));
-      return s;
-    }
-    // Re-advertise if the folder scan was never successful and files showed
-    // up later? Not in phase 1: one index per session keeps things simple.
-    (void)index_status;
+    last_activity=absl::Now();s=HandleMessage(type,payload);
+    if(!s.ok()){stats_.last_error=std::string(s.message());return s;}
+    if(peer_closed_)return absl::OkStatus();
   }
 }
 
-}  // namespace bep
+} // namespace bep
