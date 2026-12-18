@@ -1,0 +1,16 @@
+<?xml version='1.0' encoding='utf-8'?>
+<project version="4">
+  <component name="Debug Profiles">
+    <debug-profiles>
+      <debug-profile>
+        <option name="id" value="5a1b8a35-a507-5adb-a063-ce0213265f4e" />
+        <option name="type" value="gdb" />
+        <option name="name" value="Symbian App GDB" />
+        <settings>
+          <option name="executable" value="$PROJECT_DIR$/sdk-debug" />
+          <option name="workingDir" value="$PROJECT_DIR$" />
+        </settings>
+      </debug-profile>
+    </debug-profiles>
+  </component>
+</project>

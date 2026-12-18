@@ -1,0 +1,9 @@
+.symbian/
+.idea/workspace.xml
+sdk-location.json
+compile_commands.json
+# Build artifacts
+*.sis
+__pycache__/
+# Private test keys (throwaway harness identity - never commit keys)
+vendor/host-tools/test-identity/*.key

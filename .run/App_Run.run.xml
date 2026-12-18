@@ -1,0 +1,6 @@
+<?xml version='1.0' encoding='utf-8'?>
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="App Run" type="CMakeRunConfiguration" factoryName="Application" PROJECT_NAME="syncthing_client" TARGET_NAME="syncthing_client" CONFIG_NAME="Symbian App" RUN_PATH="$PROJECT_DIR$/sdk-run" PROGRAM_PARAMS="" WORKING_DIR="$PROJECT_DIR$" PASS_PARENT_ENVS_2="true">
+    <method v="2" />
+  </configuration>
+</component>

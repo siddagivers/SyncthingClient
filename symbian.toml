@@ -1,0 +1,23 @@
+[project]
+name = "syncthing_client"
+kind = "e32-import"
+cmake_preset = "symbian-pic"
+uid3 = 0xe6c777be
+# Required by Symbian's in_sock protocol layer for TCP/UDP sockets. Without
+# it, the listener may bind but the UDP discovery sendto is denied EACCES.
+capabilities = ["NetworkServices"]
+
+[package]
+uid = 0xe6c777be
+name = "syncthing_client"
+vendor = "Local development"
+executable_name = "syncthing_client.exe"
+version = [0, 4, 8]
+
+[application]
+caption = "syncthing_client"
+short_caption = "syncthing_client"
+icon = "icon.svg"
+
+# Add translations as [application.localizations.fr], with caption and
+# short_caption. The SDK compiles the menu resources; no RSS files are needed.

@@ -1,0 +1,10 @@
+{
+  "preferences": {
+    "name": "syncthing_client",
+    "uid3": 3871831998,
+    "architecture": "armv6",
+    "timer_tasks": true,
+    "ide": "intellij",
+    "port": 24690
+  }
+}
