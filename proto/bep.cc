@@ -1,6 +1,8 @@
 #include "proto/bep.h"
 
 #include <cstring>
+#include <algorithm>
+#include "absl/time/clock.h"
 
 #include "proto/lz4block.h"
 
@@ -274,8 +276,8 @@ static bool DecodeFileInfo(ProtoReader* r, FileInfo* f) {
           if (bw == kWireVarint && br.ReadVarint(&v)) {
             if (bf == 1) b.offset = static_cast<std::int64_t>(v);
             if (bf == 2) b.size = static_cast<std::int32_t>(v);
-          } else if (bw == kWireBytes) {
-            if (bf == 3 && !br.ReadBytes(&b.hash)) return false;
+          } else if (bf == 3 && bw == kWireBytes) {
+            if (!br.ReadBytes(&b.hash)) return false;
           } else if (!br.SkipField(bw)) {
             return false;
           }
@@ -532,10 +534,18 @@ absl::Status SendMessage(ByteStream& stream, int type,
 absl::Status ReceiveMessage(ByteStream& stream, int* type, int* compression,
                             std::string* payload, absl::Time deadline) {
   std::uint8_t two[2];
-  absl::Status s = ReadExact(stream, two, 2, deadline);
+  // A ping or rescan deadline applies only while waiting for the first
+  // byte. Once a frame arrives, give it its own bounded transfer window.
+  absl::Status s = ReadExact(stream, two, 1, deadline);
+  if (!s.ok()) return s;
+  deadline = std::max(deadline, absl::Now() + absl::Seconds(60));
+  s = ReadExact(stream, two + 1, 1, deadline);
+  if (s.code()==absl::StatusCode::kDeadlineExceeded)
+    return absl::DataLossError("timeout mid-frame");
   if (!s.ok()) return s;
   std::uint16_t hdr_len = 0;
   ReadU16BE(two, &hdr_len);
+  if (hdr_len > 32767) return absl::InvalidArgumentError("invalid BEP header length");
 
   std::vector<std::uint8_t> hdr_buf(hdr_len);
   if (hdr_len > 0) {
@@ -558,17 +568,20 @@ absl::Status ReceiveMessage(ByteStream& stream, int* type, int* compression,
     return absl::InvalidArgumentError("message length exceeds maximum");
   }
 
+  if (*compression == kCompressionNone) {
+    payload->resize(msg_len);
+    if (!msg_len) return absl::OkStatus();
+    s = ReadExact(stream, reinterpret_cast<std::uint8_t*>(payload->data()), msg_len, deadline);
+    if (s.code()==absl::StatusCode::kDeadlineExceeded)
+      return absl::DataLossError("timeout mid-frame");
+    return s;
+  }
   std::vector<std::uint8_t> body(msg_len);
   if (msg_len > 0) {
     s = ReadExact(stream, body.data(), msg_len, deadline);
     if (!s.ok()) return s.code()==absl::StatusCode::kDeadlineExceeded ? absl::DataLossError("timeout mid-frame") : s;
   }
 
-  if (*compression == kCompressionNone) {
-    if (body.empty()) payload->clear();
-    else payload->assign(reinterpret_cast<const char*>(body.data()), body.size());
-    return absl::OkStatus();
-  }
   if (*compression == kCompressionLz4) {
     std::string decoded;
     if (!Lz4DecodeSyncthingBody(body.data(), body.size(), kMaxDecompressed,

@@ -3,8 +3,7 @@ name = "syncthing_client"
 kind = "e32-import"
 cmake_preset = "symbian-pic"
 uid3 = 0xe6c777be
-# Required by Symbian's in_sock protocol layer for TCP/UDP sockets. Without
-# it, the listener may bind but the UDP discovery sendto is denied EACCES.
+# Outbound WLAN and TCP.
 capabilities = ["NetworkServices"]
 
 [package]
@@ -12,7 +11,7 @@ uid = 0xe6c777be
 name = "syncthing_client"
 vendor = "Local development"
 executable_name = "syncthing_client.exe"
-version = [0, 5, 1]
+version = [0, 5, 2]
 
 [application]
 caption = "syncthing_client"

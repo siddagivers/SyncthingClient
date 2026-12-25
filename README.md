@@ -1,6 +1,21 @@
 # Syncthing Client for Symbian Belle / Anna (ARMv6)
 
-**0.5.1 experimental direct-connect build.** This is a native Symbian C++ BEP client, not the Android wrapper or a port of Syncthing's entire Go daemon. The Android fork runs a native Syncthing process and manages its lifecycle; on Symbian we implement the WLAN/TCP/TLS/BEP layers directly.
+**0.5.2 experimental direct-connect source.** This is a native Symbian C++ BEP client, not the Android wrapper or a port of Syncthing's entire Go daemon. The Android fork runs a native Syncthing process and manages its lifecycle; on Symbian we implement the WLAN/TCP/TLS/BEP layers directly.
+
+## Upgrading from 0.5.1
+
+Keep the existing `C:\SyncthingConfig\` directory and the hidden state file in
+`C:\SyncthingShare\`. The app UID, folder path, state format and phone
+identity are unchanged. Reuse the original signing identity for the SIS.
+Version 0.4.8 on `main` was an inbound, send-only test client. Do not pair
+the old shared demo identity. The phone target now excludes the demo
+listener, UDP worker and embedded test credentials.
+
+Version 0.5.2 uses TLS 1.3 with explicit certificate pinning. An idle timer can
+wake the protocol loop without treating inactivity as a TLS failure. A stalled
+block request times out even if the PC keeps sending pings. A replacement
+index entry cancels any in-flight copy of that path. Changing sharing or
+pausing the folder causes a new handshake before more data is exchanged.
 
 ## First installation on Nokia N8
 
@@ -29,7 +44,7 @@
 
    `iap=0` asks the phone to choose a WLAN access point. If a valid numeric WLAN IAP ID is known, set it here for unattended reconnects. An IAP is not the Wi-Fi password, SSID or IP address. Start with a manually connected WLAN and an unlocked screen.
 5. Add the printed **Phone device ID** to Syncthing as a remote device. It is the phone that dials the server, so no TCP listener or discovery on the phone is needed. Share a small, otherwise empty **Send & Receive** folder with the same folder ID. Allow the server's TCP sync port (normally 22000) on the trusted LAN firewall. Do not open the management GUI port or disable the firewall.
-6. Launch the Nokia application, select WLAN, and watch the log. It should show `WLAN: connection active`, `TCP connected; local IP ...`, `TLS verified: ... bep/1.0`, `Peer ClusterConfig confirmed`, `Sent index`. Try copying one small text file to `C:\SyncthingShare\` and a different small text file into the desktop folder. Keep the phone's clock correct for certificate validation.
+6. Launch the Nokia application, select WLAN, and watch the log. It should show `WLAN: connection active`, `TCP connected; local IP ...`, `TLS verified: ... bep/1.0`, `Peer ClusterConfig confirmed`, `Sent index`. The header changes to `Connected - index sent` only at this stage. This confirms negotiation, not completion of every file. Try copying one small text file to `C:\SyncthingShare\` and a different small text file into the desktop folder. Keep the phone's clock correct for certificate validation.
 
 ### Diagnostics (the new connection path)
 
@@ -41,12 +56,49 @@
 
 ## Sync status and limitations
 
-- This implementation supports file upload and download, SHA-256 checks per received block, temporary-file staging, cached version metadata, periodic rescan, and non-conflicting file updates. An existing locally altered file is not intentionally overwritten; concurrent versions are logged for manual resolution. No explicit deletion/tombstone propagation, no symlink support, and no promised empty-directory replication. Use a disposable test folder, not a production folder. The Symbian FAT filesystem is case-insensitive; files >2 GiB and very large index/block messages are unsupported. Hidden files/dirs are skipped. The share path remains `C:\SyncthingShare\`.
-- The client uses pinned device certificates and mutual TLS (TLS 1.2/1.3, ALPN `bep/1.0`) in **outbound** direct mode. It will not accept an invalid/missing configuration and silently fall back to the shared embedded test identity. The old inbound discovery code remains for reference only; direct mode does not start it.
+- This implementation supports file upload and download, SHA-256 checks per received block, temporary-file staging, cached version metadata, periodic rescan, and non-conflicting file updates. An existing locally altered file is not intentionally overwritten; concurrent versions are logged for manual resolution. No explicit deletion/tombstone propagation, no symlink support, and no automatic conflict resolution. Use a disposable test folder, not a production folder. The Symbian FAT filesystem is case-insensitive; files >2 GiB and very large index/block messages are unsupported. Hidden files/dirs are skipped. The share path remains `C:\SyncthingShare\`.
+- The client uses pinned device certificates and mutual TLS (TLS 1.3, ALPN `bep/1.0`) in **outbound** direct mode. It will not accept an invalid/missing configuration and silently fall back to the shared embedded test identity. The embedded test fixture is used only by the historical host harness.
 - Certificate/private key live in a user-readable directory on the test device. Protect the phone and its backup; production deployment should use the application's private data cage.
 - Native WLAN, native random DLL, TLS and storage APIs must still be verified on a real N8. This release is not a full Syncthing daemon replacement.
 
+## On-phone acceptance test
+
+Use an isolated, backed-up test folder. Keep the phone on WLAN and the
+app open. Test one change at a time and allow for a 60-second phone scan.
+
+1. Copy a new text file from each side using different names. Compare the
+   actual contents. Look for `Received and verified` and `Served request`.
+2. Copy a photo larger than 128 KiB from the PC, then another from the phone.
+   Compare SHA-256 on a PC against copies retrieved over USB. Try an empty
+   directory and an empty file.
+3. Edit a received file on the phone and verify the PC changes. Then edit it
+   on the PC and verify the phone changes. Restart the app and check that
+   there is no repeat download.
+4. Disconnect WLAN during a larger transfer. The prior destination must
+   remain intact. Restore WLAN and check for a new handshake and verified
+   copy. Transfers restart from the beginning. Repeat with the screen locked.
+5. If sync fails, record the version, last complete log line and error
+   number, plus the time of the PC log entry. Never share private keys.
+
+A deletion on either side is not propagated. An existing copy may return
+after reconnect. Concurrent edits need manual reconciliation. The status
+line is not a completion indicator. Sync stops when the app exits.
+
 ## Build and verification
+
+On the original Linux development host with Python 3.11+, g++, the
+`symbian` CLI and the existing signing identity, run from this checkout:
+
+```sh
+python3 vendor/host-tools/build_belle.py --sdk /ai/docker-migration/runtime/apps/opencode/build-tools/symbian/sdk
+```
+
+The helper checks the SDK, runs both native host suites, builds the ARMv6
+executable, packages it and signs the result in
+`.symbian/package/SyncthingClient_v0.5.2_Belle_signed.sis`. If you already
+selected another SDK in `sdk-location.json`, omit `--sdk`. It never generates
+or replaces phone keys. The equivalent manual steps follow.
+
 
 SDK 0.3.0 with EKA2 ARM EABI streams, storage, timer and Mbed TLS libraries. Set `sdk-location.json` to your installed SDK. On the original development machine:
 

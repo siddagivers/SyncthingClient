@@ -3,7 +3,7 @@ project(syncthing_client LANGUAGES CXX ASM)
 include(SymbianApp)
 
 # Protocol library (platform-independent, unit + integration tested on host)
-# plus the Symbian UI/listener/TLS glue.
+# plus the Symbian UI/WLAN/TLS glue.
 symbian_add_executable(syncthing_client
   app.cc
   direct_client.cc
@@ -12,7 +12,6 @@ symbian_add_executable(syncthing_client
   proto/deviceid.cc
   proto/lz4block.cc
   proto/bep.cc
-  proto/discovery.cc
   proto/session.cc)
 
 set(SYMBIAN_ENABLE_ABSEIL_STATUS ON CACHE BOOL "Required by this app" FORCE)
@@ -33,7 +32,7 @@ target_link_libraries(syncthing_client PRIVATE
   Symbian::Gdi
   Symbian::AbseilStatusOr
   Symbian::Stackless
-  Symbian::Connectivity  # TcpListener/TcpClient (Tls pulls it in too)
+  Symbian::Connectivity  # native socket support
   Symbian::Tls           # esock/insock + vendored Mbed TLS 1.3
   Symbian::Storage)      # File Server access for the shared folder
 

@@ -82,7 +82,7 @@ bool Lz4DecodeSyncthingBody(const std::uint8_t* src, std::size_t src_size,
     return false;
   }
   if (decoded != uncompressed) return false;
-  out->assign(buf.begin(), buf.end());
+  out->swap(buf);
   return true;
 }
 

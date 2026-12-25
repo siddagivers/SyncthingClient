@@ -113,7 +113,7 @@ class Wlan {
     } else {
       prefs.SetDialogPreference(ECommDbDialogPrefPrompt);
     }
-    sink.OnLine("WLAN: select your Wi-Fi access point");
+    sink.OnLine(cfg.iap ? "WLAN: opening IAP "+std::to_string(cfg.iap) : "WLAN: select your Wi-Fi access point");
     e=connection.Start(prefs);
     if(e==KErrNone) sink.OnLine("WLAN: connection active");
     return e;
@@ -180,7 +180,10 @@ class Socket {
     }
     if(req!=KRequestPending) return req.Int();
     cancel(); User::WaitForRequest(req);
-    return stop_.load()?KErrCancel:KErrTimedOut;
+    // Completion can race the timer. A completed read has already consumed
+    // these bytes, so never report a timeout and drop them.
+    if (req.Int() != KErrCancel) return req.Int();
+    return stop_.load() ? KErrCancel : KErrTimedOut;
   }
   RSocket socket_;
   RTimer timer_;
@@ -200,6 +203,8 @@ class TlsClient : public bep::ByteStream {
     mbedtls_ctr_drbg_free(&rng_); mbedtls_entropy_free(&entropy_);
   }
   absl::Status Connect(const Config& cfg,bep::StatusSink& sink){
+    if (cfg.peer_id.size()!=32)
+      return absl::UnauthenticatedError("missing PC Device ID");
     if(psa_crypto_init()!=PSA_SUCCESS) return absl::InternalError("PSA crypto init failed (secure RNG unavailable?)");
     const unsigned char personalization[]="symbian-sync-direct";
     int r=mbedtls_ctr_drbg_seed(&rng_,mbedtls_entropy_func,&entropy_,personalization,sizeof(personalization)-1);
@@ -215,11 +220,11 @@ class TlsClient : public bep::ByteStream {
     r=mbedtls_ssl_config_defaults(&conf_,MBEDTLS_SSL_IS_CLIENT,MBEDTLS_SSL_TRANSPORT_STREAM,MBEDTLS_SSL_PRESET_DEFAULT);
     if(r) return Error("TLS config",r);
     mbedtls_ssl_conf_rng(&conf_,mbedtls_ctr_drbg_random,&rng_);
-    mbedtls_ssl_conf_min_tls_version(&conf_,MBEDTLS_SSL_VERSION_TLS1_2);
+    mbedtls_ssl_conf_min_tls_version(&conf_,MBEDTLS_SSL_VERSION_TLS1_3);
     mbedtls_ssl_conf_max_tls_version(&conf_,MBEDTLS_SSL_VERSION_TLS1_3);
     mbedtls_ssl_conf_authmode(&conf_,MBEDTLS_SSL_VERIFY_REQUIRED);
     // With peer_id the initialized trust list is empty. Verify() authorizes
-    // only the matching leaf. Both TLS versions require a non-null CA list.
+    // only the matching leaf. The TLS verifier requires a non-null CA list.
     mbedtls_ssl_conf_ca_chain(&conf_,&peer_,nullptr);
     // Syncthing authenticates the exact device certificate (Device ID), not
     // a DNS hostname. Keep expiry and other verification flags enabled.
@@ -232,6 +237,11 @@ class TlsClient : public bep::ByteStream {
     if(r) return Error("BEP ALPN",r);
     r=mbedtls_ssl_setup(&ssl_,&conf_);
     if(r) return Error("TLS setup",r);
+    // Mbed TLS 3.6.3+ requires an explicit hostname policy. BEP uses
+    // the configured SHA-256 leaf pin, independent of IP or DNS. Verify
+    // remains mandatory and rejects any leaf other than the pinned one.
+    r=mbedtls_ssl_set_hostname(&ssl_,nullptr);
+    if(r) return Error("TLS peer identity setup",r);
     mbedtls_ssl_set_bio(&ssl_,&socket_,Send,Recv,nullptr);
     socket_.deadline=absl::Now()+absl::Seconds(40);
     sink.OnLine("TLS: client handshake + certificate pin");
@@ -250,7 +260,8 @@ class TlsClient : public bep::ByteStream {
     do{r=mbedtls_ssl_read(&ssl_,out.data(),std::min<size_t>(out.size(),16384));}while((r==MBEDTLS_ERR_SSL_WANT_READ||r==MBEDTLS_ERR_SSL_WANT_WRITE)&&absl::Now()<deadline);
     if(r>0) return static_cast<size_t>(r);
     if(r==MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return size_t{0};
-    if(r==MBEDTLS_ERR_SSL_TIMEOUT) return absl::DeadlineExceededError("TLS read timeout");
+    if(r==MBEDTLS_ERR_SSL_WANT_READ || r==MBEDTLS_ERR_SSL_WANT_WRITE)
+      return absl::DeadlineExceededError("TLS read deadline");
     return Error("TLS read",r);
   }
   absl::Status Write(std::span<const std::uint8_t> data,absl::Time deadline) override {
@@ -283,7 +294,10 @@ class TlsClient : public bep::ByteStream {
   static int Recv(void* ctx,unsigned char* data,size_t n){
     auto* s=static_cast<Socket*>(ctx);size_t got=0;s->last_error=s->Recv(data,n,&got);
     if(s->last_error==KErrNone)return static_cast<int>(got);
-    return s->last_error==KErrTimedOut?MBEDTLS_ERR_SSL_TIMEOUT:MBEDTLS_ERR_NET_RECV_FAILED;
+    // A scheduled BEP ping/rescan is a resumable read boundary, not a
+    // fatal TLS error. An interrupted BEP frame still closes the session.
+    return s->last_error==KErrTimedOut ? MBEDTLS_ERR_SSL_WANT_READ
+                                       : MBEDTLS_ERR_NET_RECV_FAILED;
   }
   absl::Status Error(const char* stage,int r){return absl::UnavailableError(TlsError(stage,r)+"; socket="+std::to_string(socket_.last_error));}
   Socket& socket_;
@@ -295,6 +309,8 @@ class TlsClient : public bep::ByteStream {
 absl::StatusOr<Config> LoadConfig(){
   auto settings=ReadSmall(u"settings.txt");if(!settings.ok())return absl::FailedPreconditionError(
       "Cannot read C:\\SyncthingConfig\\settings.txt (" + std::string(settings.status().message()) + ")");
+  // Accept a UTF-8 BOM from Windows text editors.
+  if(settings->starts_with("\xEF\xBB\xBF"))settings->erase(0,3);
   Config c;
   for(size_t p=0;p<settings->size();){
     size_t end=settings->find('\n',p);if(end==std::string::npos)end=settings->size();
@@ -350,12 +366,12 @@ void Run(const Config& cfg,bep::FolderSource& folder,bep::StatusSink& sink,const
       if(!s.ok()){++failures;state.store(2);sink.OnLine(std::string(s.message()));Delay(stop,10);continue;}
       state.store(3);failures=0;
       bep::SessionConfig session;
-      session.folder_id=cfg.folder;session.device_name="SymbianSync";session.client_name="syncthing-symbian";session.client_version="0.5.1";
+      session.folder_id=cfg.folder;session.device_name="SymbianSync";session.client_name="syncthing-symbian";session.client_version="0.5.2";
       session.local_device_id=cfg.local_id;session.peer_device_id=cfg.peer_id;
       for(int i=0;i<8;++i)session.version_counter_id=(session.version_counter_id<<8)|static_cast<unsigned char>(cfg.local_id[i]);
       bep::Session protocol(tls,sink,folder,session);
       s=protocol.Run();sink.OnLine(s.ok()?"BEP session closed":"BEP error: "+std::string(s.message()));
-      state.store(1);Delay(stop,5);
+      state.store(s.ok()?1:2);Delay(stop,5);
     }
     if(!stop.load()){sink.OnLine("WLAN re-open after connection failures");Delay(stop,10);}
   }

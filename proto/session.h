@@ -42,7 +42,8 @@ struct SessionConfig {
   std::uint32_t block_size = 128 * 1024;
   // Timeouts.
   absl::Duration handshake_timeout = absl::Minutes(2);
-  absl::Duration idle_timeout = absl::Minutes(15);
+  absl::Duration idle_timeout = absl::Minutes(2);
+  absl::Duration response_timeout = absl::Seconds(60);
   absl::Duration ping_interval = absl::Seconds(30);
   // Maximum request payload we are willing to serve (Syncthing blocks are
   // <= 16 MiB; MaxRequestSize is 32 MiB).
@@ -70,6 +71,7 @@ struct SessionStats {
 class StatusSink {
  public:
   virtual ~StatusSink() = default;
+  virtual void OnIndexSent() {}
   virtual void OnLine(std::string_view line) = 0;
 };
 
@@ -92,6 +94,9 @@ class FolderSource {
   virtual absl::Status LoadState(Index* out) { *out=Index{}; return absl::OkStatus(); }
   virtual absl::Status SaveState(const Index&) { return absl::OkStatus(); }
   virtual bool CanReceive() const { return false; }
+  virtual absl::Status EnsureDirectory(const std::string&) {
+    return absl::UnimplementedError("directory creation disabled");
+  }
   virtual absl::Status BeginReceive(const FileInfo&) { return absl::UnimplementedError("receive disabled"); }
   virtual absl::Status WriteReceive(std::uint64_t, std::string_view) { return absl::UnimplementedError("receive disabled"); }
   virtual absl::Status CommitReceive(const FileInfo&, const FileInfo*) { return absl::UnimplementedError("receive disabled"); }
@@ -115,6 +120,8 @@ class Session {
   absl::Status SaveState();
   absl::Status QueueRemote(const std::string& folder, const std::vector<FileInfo>& files);
   absl::Status NextDownload();
+  absl::Status RequestBlock();
+  absl::Time response_deadline_ = absl::InfiniteFuture();
   absl::Status HandleResponse(const Response&);
   absl::Status CommitDownload();
   absl::Status HandleRequest(const Request& req);
