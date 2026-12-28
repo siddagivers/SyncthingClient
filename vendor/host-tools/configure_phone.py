@@ -13,8 +13,32 @@ import re
 from deviceid import device_id_string, chunkify, luhnify
 
 
-def run(*args):
-    return subprocess.check_output(args, stderr=subprocess.PIPE)
+def openssl_path():
+    explicit = os.environ.get('OPENSSL_EXE')
+    if explicit:
+        path = pathlib.Path(explicit.strip('"'))
+        if not path.is_absolute() or not path.is_file():
+            sys.exit('Set OPENSSL_EXE to the full path of openssl.exe.')
+        return str(path)
+    if os.name == 'nt':
+        # Try installed copies even if the terminal predates the PATH change.
+        for root in ('ProgramW6432', 'ProgramFiles', 'ProgramFiles(x86)'):
+            if not os.environ.get(root):
+                continue
+            for subdir in ('OpenSSL-Win64/bin', 'OpenSSL-Win32/bin',
+                           'OpenSSL/bin', 'Git/usr/bin', 'Git/mingw64/bin'):
+                path = pathlib.Path(os.environ[root], subdir, 'openssl.exe')
+                if path.is_file():
+                    return str(path)
+    return shutil.which('openssl')
+
+
+def openssl(*args):
+    exe = openssl_path()
+    if not exe:
+        sys.exit('OpenSSL command not found. Install the OpenSSL command-line tools '
+                 'or set OPENSSL_EXE to the full path of openssl.exe.')
+    return subprocess.check_output([exe, *args], stderr=subprocess.PIPE)
 
 
 def main():
@@ -44,12 +68,12 @@ def main():
             p.error('PC Device ID checksum or padding is invalid')
     else:
         cert = args.peer_cert.resolve(strict=True)
-        peer_text = run('openssl','x509','-in',str(cert),'-noout','-text').decode()
+        peer_text = openssl('x509','-in',str(cert),'-noout','-text').decode()
         if 'Public Key Algorithm: ED25519' in peer_text or 'Public Key Algorithm: ED448' in peer_text:
             p.error('This SDK cannot negotiate Ed25519/Ed448 certificates; use a separate ECDSA/RSA test instance. Do not replace your existing Syncthing identity.')
         if not ('Public Key Algorithm: id-ecPublicKey' in peer_text or 'Public Key Algorithm: rsaEncryption' in peer_text):
             p.error('unsupported peer certificate algorithm')
-        peer_der=run('openssl','x509','-in',str(cert),'-outform','DER')
+        peer_der=openssl('x509','-in',str(cert),'-outform','DER')
         peer_id=device_id_string(peer_der)
     out = args.output.resolve()
     out.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -60,13 +84,13 @@ def main():
         # Unique ECDSA P-256 certificate, compatible with Syncthing and the SDK.
         old = os.umask(0o077)
         try:
-            run('openssl','req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1','-nodes','-sha256','-days','3650','-subj','/O=Syncthing/OU=Nokia N8/CN=syncthing','-addext','subjectAltName=DNS:syncthing','-keyout',str(phone_key),'-out',str(phone_crt))
+            openssl('req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1','-nodes','-sha256','-days','3650','-subj','/O=Syncthing/OU=Nokia N8/CN=syncthing','-addext','subjectAltName=DNS:syncthing','-keyout',str(phone_key),'-out',str(phone_crt))
         finally:
             os.umask(old)
     phone_key.chmod(0o600)
-    if run('openssl','x509','-in',str(phone_crt),'-pubkey','-noout') != run('openssl','pkey','-in',str(phone_key),'-pubout'):
+    if openssl('x509','-in',str(phone_crt),'-pubkey','-noout') != openssl('pkey','-in',str(phone_key),'-pubout'):
         p.error('existing phone certificate and key do not match')
-    local_der=run('openssl','x509','-in',str(phone_crt),'-outform','DER')
+    local_der=openssl('x509','-in',str(phone_crt),'-outform','DER')
     if device_id_string(local_der)==peer_id:p.error('peer and phone certificate must be different')
     settings=f'server={ip}\nport={args.port}\nfolder={args.folder}\niap={args.iap}\n'
     if args.peer_id is not None:
@@ -79,10 +103,12 @@ def main():
     print('Phone device ID:',device_id_string(local_der))
     print('Peer device ID: ',peer_id)
     files = 'settings.txt, phone.crt, phone.key' + (', peer.crt' if args.peer_cert else '')
-    print('Copy', files, 'from', out, 'to C:\\SyncthingConfig on the Nokia')
+    print('Copy', files, 'from', out, 'to C:\\Data\\SyncthingConfig on the Nokia')
     print('Keep phone.key private. Add the phone device ID and share folder',args.folder,'as Send & Receive in Syncthing.')
 
 if __name__=='__main__':
     try: main()
     except subprocess.CalledProcessError as e:
         sys.exit(e.stderr.decode(errors='replace'))
+    except OSError as e:
+        sys.exit(f'Could not prepare phone configuration: {e}')

@@ -11,6 +11,7 @@
 #include <in_sock.h>
 #include <native/commdbconnpref.h>
 #include <symbian/api/storage/storage.h>
+#include <symbian/native_status.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 #include <mbedtls/pk.h>
@@ -20,18 +21,26 @@
 #include <mbedtls/base64.h>
 #include <mbedtls/net_sockets.h>
 #include <psa/crypto.h>
+#include "config_files.h"
 #include "proto/sha256.h"
 #include "proto/deviceid.h"
 
 namespace direct {
 namespace {
 using namespace symbian::api::storage;
-const std::u16string kConfigRoot = u"C:\\SyncthingConfig\\";
 constexpr size_t kConfigMax = 32 * 1024;
 
-absl::StatusOr<std::string> ReadSmall(const char16_t* name) {
-  auto file = ReadOnlyFile::Open(kConfigRoot + name);
-  if (!file.ok()) return file.status();
+absl::StatusOr<std::string> ReadSmall(std::u16string_view path) {
+  auto file = ReadOnlyFile::Open(path);
+  if (!file.ok()) {
+    // SDK 0.3.0 maps a missing directory (-12) to Internal, unlike a missing
+    // file (-1). Both mean settings may still be at the legacy location.
+    const int error = symbian::NativeErrorFromStatus(file.status());
+    if (error == KErrNotFound || error == KErrPathNotFound) {
+      return absl::NotFoundError(file.status().message());
+    }
+    return file.status();
+  }
   auto size = file->Size();
   if (!size.ok()) return size.status();
   if (*size == 0 || *size > kConfigMax) return absl::InvalidArgumentError("bad config file size");
@@ -307,11 +316,13 @@ class TlsClient : public bep::ByteStream {
 } // namespace
 
 absl::StatusOr<Config> LoadConfig(){
-  auto settings=ReadSmall(u"settings.txt");if(!settings.ok())return absl::FailedPreconditionError(
-      "Cannot read C:\\SyncthingConfig\\settings.txt (" + std::string(settings.status().message()) + ")");
+  ConfigFiles files(ReadSmall);
+  auto settings = files.ReadSettings();
+  if (!settings.ok()) return settings.status();
   // Accept a UTF-8 BOM from Windows text editors.
   if(settings->starts_with("\xEF\xBB\xBF"))settings->erase(0,3);
   Config c;
+  c.directory = files.directory();
   for(size_t p=0;p<settings->size();){
     size_t end=settings->find('\n',p);if(end==std::string::npos)end=settings->size();
     std::string line=settings->substr(p,end-p);if(!line.empty()&&line.back()=='\r')line.pop_back();p=end+1;
@@ -331,16 +342,18 @@ absl::StatusOr<Config> LoadConfig(){
   }
   TUint32 address=0;
   if(!ParseIp(c.host,&address)||c.folder.empty()||c.folder.size()>128||c.folder.find_first_of("\r\n\t")!=std::string::npos)return absl::InvalidArgumentError("settings: valid server IPv4 and folder required");
-  auto cert=ReadSmall(u"phone.crt"),key=ReadSmall(u"phone.key");
-  if(!cert.ok())return absl::FailedPreconditionError("cannot read phone.crt");
-  if(!key.ok())return absl::FailedPreconditionError("cannot read phone.key");
+  auto cert = files.Read(u"phone.crt");
+  if (!cert.ok()) return cert.status();
+  auto key = files.Read(u"phone.key");
+  if (!key.ok()) return key.status();
   c.phone_cert=std::move(*cert);c.phone_key=std::move(*key);
   auto local_id=ParseCert(c.phone_cert);if(!local_id.ok())return local_id.status();
   c.local_id=std::move(*local_id);
   // Only legacy configurations without a peer_id may use peer.crt.
   if (c.peer_id.empty()) {
-    auto peer=ReadSmall(u"peer.crt");
-    if(!peer.ok())return absl::FailedPreconditionError("set peer_id or supply peer.crt");
+    auto peer = files.Read(u"peer.crt");
+    if (!peer.ok()) return absl::FailedPreconditionError(
+        "Set peer_id in settings.txt or supply " + c.directory + "peer.crt");
     c.peer_cert=std::move(*peer);
     auto peer_id=ParseCert(c.peer_cert);if(!peer_id.ok())return peer_id.status();
     c.peer_id=std::move(*peer_id);
@@ -366,7 +379,7 @@ void Run(const Config& cfg,bep::FolderSource& folder,bep::StatusSink& sink,const
       if(!s.ok()){++failures;state.store(2);sink.OnLine(std::string(s.message()));Delay(stop,10);continue;}
       state.store(3);failures=0;
       bep::SessionConfig session;
-      session.folder_id=cfg.folder;session.device_name="SymbianSync";session.client_name="syncthing-symbian";session.client_version="0.5.2";
+      session.folder_id=cfg.folder;session.device_name="SymbianSync";session.client_name="syncthing-symbian";session.client_version="0.5.3";
       session.local_device_id=cfg.local_id;session.peer_device_id=cfg.peer_id;
       for(int i=0;i<8;++i)session.version_counter_id=(session.version_counter_id<<8)|static_cast<unsigned char>(cfg.local_id[i]);
       bep::Session protocol(tls,sink,folder,session);

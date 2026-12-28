@@ -8,6 +8,7 @@
 
 namespace direct {
 struct Config {
+  std::string directory;  // Selected phone configuration directory for diagnostics.
   std::string host, folder, phone_cert, phone_key, peer_cert;
   std::uint16_t port = 22000;
   std::uint32_t iap = 0;

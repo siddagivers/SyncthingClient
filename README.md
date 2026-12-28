@@ -1,17 +1,27 @@
 # Syncthing Client for Symbian Belle / Anna (ARMv6)
 
-**0.5.2 experimental direct-connect source.** This is a native Symbian C++ BEP client, not the Android wrapper or a port of Syncthing's entire Go daemon. The Android fork runs a native Syncthing process and manages its lifecycle; on Symbian we implement the WLAN/TCP/TLS/BEP layers directly.
+**0.5.3 experimental direct-connect client.** This native Symbian C++ client
+connects to a Syncthing peer over WLAN using TCP, TLS and BEP.
 
-## Upgrading from 0.5.1
+## Upgrading from 0.5.1 or 0.5.2
 
-Keep the existing `C:\SyncthingConfig\` directory and the hidden state file in
-`C:\SyncthingShare\`. The app UID, folder path, state format and phone
-identity are unchanged. Reuse the original signing identity for the SIS.
+Exit the client and open the signed SIS in File Manager. The 0.5.3 release
+uses the same app UID and signing certificate as the 0.5.2 Belle release.
+Leave your configuration where it is. Keep the hidden state file in
+`C:\SyncthingShare\`, separate from the configuration directory.
+You can reuse your existing phone ID and PC pairing.
+
+The app looks for `C:\Data\SyncthingConfig\settings.txt` first. If that file
+or its directory is missing, it tries `C:\SyncthingConfig\settings.txt`.
+The selected directory supplies all certificates and the private key.
+A missing key or invalid configuration will stop startup. The log shows
+the selected directory when configuration succeeds.
+
 Version 0.4.8 on `main` was an inbound, send-only test client. Do not pair
 the old shared demo identity. The phone target now excludes the demo
 listener, UDP worker and embedded test credentials.
 
-Version 0.5.2 uses TLS 1.3 with explicit certificate pinning. An idle timer can
+The client uses TLS 1.3 with explicit certificate pinning. An idle timer can
 wake the protocol loop without treating inactivity as a TLS failure. A stalled
 block request times out even if the PC keeps sending pings. A replacement
 index entry cancels any in-flight copy of that path. Changing sharing or
@@ -31,8 +41,10 @@ pausing the folder causes a new handshake before more data is exchanged.
      --output ./SyncthingConfig
    ```
 
+   On Windows the setup script checks common OpenSSL and Git installation directories and the PATH. Set `OPENSSL_EXE` to the full executable path to select a specific copy.
+
    Each new configuration gets a unique ECDSA P-256 phone identity. Reuse the same output directory to keep the phone identity across upgrades. Keep `phone.key` private and backed up. Exclude the whole directory from version control and synchronization.
-4. Copy `settings.txt`, `phone.crt` and `phone.key` into `C:\SyncthingConfig\` on the Nokia. The app verifies the SHA-256 digest of the actual server certificate against `peer_id`. An invalid or duplicate ID stops setup. When `peer_id` is set, any old `peer.crt` is ignored. For legacy configurations without `peer_id`, use `--peer-cert /path/to/cert.pem` in place of `--peer-id ...` and also copy the generated `peer.crt`. Never copy the PC's private key or use the GUI certificate.
+4. Copy `settings.txt`, `phone.crt` and `phone.key` into `C:\Data\SyncthingConfig\` on the Nokia. The app verifies the SHA-256 digest of the actual server certificate against `peer_id`. An invalid or duplicate ID stops setup. When `peer_id` is set, any old `peer.crt` is ignored. For legacy configurations without `peer_id`, use `--peer-cert /path/to/cert.pem` in place of `--peer-id ...` and also copy the generated `peer.crt`. Never copy the PC's private key or use the GUI certificate.
 
    ```ini
    server=192.168.1.100
@@ -93,11 +105,14 @@ On the original Linux development host with Python 3.11+, g++, the
 python3 vendor/host-tools/build_belle.py --sdk /ai/docker-migration/runtime/apps/opencode/build-tools/symbian/sdk
 ```
 
-The helper checks the SDK, runs both native host suites, builds the ARMv6
+The helper checks the SDK, runs all three native host suites, builds the ARMv6
 executable, packages it and signs the result in
-`.symbian/package/SyncthingClient_v0.5.2_Belle_signed.sis`. If you already
+`.symbian/package/SyncthingClient_v0.5.3_Belle_signed.sis`. If you already
 selected another SDK in `sdk-location.json`, omit `--sdk`. It never generates
 or replaces phone keys. The equivalent manual steps follow.
+
+For a release build, set `CMAKE_BUILD_TYPE` to `Release` in
+`CMakePresets.json` before building. The checkout defaults to `Debug`.
 
 
 SDK 0.3.0 with EKA2 ARM EABI streams, storage, timer and Mbed TLS libraries. Set `sdk-location.json` to your installed SDK. On the original development machine:
@@ -110,7 +125,7 @@ symbian signing sign --identity dev-local --destination .symbian/package/syncthi
 
 The `dev-local` signing identity is machine-specific. For fresh development signing, create one with `symbian signing create --identity dev-local --common-name 'Syncthing development'`.
 
-Host codec unit tests and scripted session regression tests:
+Run the host configuration, codec and session tests with the SDK installed.
 
 ```sh
 SDK=/ai/docker-migration/runtime/apps/opencode/build-tools/symbian/sdk

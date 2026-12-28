@@ -208,7 +208,7 @@ class SymbianFolderSource : public bep::FolderSource {
 
 // Shown in the window header so a screenshot alone proves which build is
 // installed on the phone. Keep in sync with [package] version in symbian.toml.
-constexpr char kBuildTag[] = "v0.5.2";
+constexpr char kBuildTag[] = "v0.5.3";
 // Process-lifetime configuration/state: workers can be completing a native RPC on Exit.
 direct::Config* g_direct=nullptr;
 std::string g_config_error;
@@ -396,6 +396,7 @@ TInt RunWindow(RWsSession* absl_nonnull session,
   if (!g_config_error.empty()) {
     queue->Push(g_config_error);
   } else if (g_direct) {
+    queue->Push("Config: " + g_direct->directory);
     queue->Push("Direct WLAN mode (no broadcast needed)");
     (void)worker->PostFiber([queue]() {
       QueueSink sink(queue);
@@ -588,7 +589,7 @@ int main() {
     g_direct=new direct::Config(std::move(*config));
     std::memcpy(digest,g_direct->local_id.data(),32);
   } else {
-    g_config_error=config.status().code()==absl::StatusCode::kNotFound ? "Setup: copy C:\\SyncthingConfig\\settings.txt and certificates" : "Configuration: "+std::string(config.status().message());
+    g_config_error = "Configuration: " + std::string(config.status().message());
   }
 
   RWsSession session;

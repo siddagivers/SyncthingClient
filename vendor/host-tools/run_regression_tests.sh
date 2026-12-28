@@ -7,6 +7,8 @@ trap 'rm -rf "$TEMP"' EXIT
 cd "$PROJ"
 COMMON=(-std=c++20 -I. "-I$SDK/host/include")
 SRC=(proto/sha256.cc proto/deviceid.cc proto/lz4block.cc proto/bep.cc proto/discovery.cc)
+g++ "${COMMON[@]}" vendor/host-tools/test_config_files.cc "$SDK/host/lib/libsymbian_host.a" -o "$TEMP/test_config_files"
+"$TEMP/test_config_files"
 g++ "${COMMON[@]}" vendor/host-tools/test_proto.cc "${SRC[@]}" "$SDK/host/lib/libsymbian_host.a" -o "$TEMP/test_proto"
 "$TEMP/test_proto"
 g++ "${COMMON[@]}" vendor/host-tools/test_session.cc "${SRC[@]}" proto/session.cc "$SDK/host/lib/libsymbian_host.a" -o "$TEMP/test_session"
