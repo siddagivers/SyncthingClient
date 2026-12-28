@@ -1,12 +1,12 @@
 # Syncthing Client for Symbian Belle / Anna (ARMv6)
 
-**0.5.3 experimental direct-connect client.** This native Symbian C++ client
+**0.5.4 diagnostic build.** This native Symbian C++ client
 connects to a Syncthing peer over WLAN using TCP, TLS and BEP.
 
-## Upgrading from 0.5.1 or 0.5.2
+## Upgrading from 0.5.1, 0.5.2 or 0.5.3
 
-Exit the client and open the signed SIS in File Manager. The 0.5.3 release
-uses the same app UID and signing certificate as the 0.5.2 Belle release.
+Exit the client and open the signed SIS in File Manager. The 0.5.4 release
+uses the same app UID and signing certificate as the 0.5.2 and 0.5.3 Belle releases.
 Leave your configuration where it is. Keep the hidden state file in
 `C:\SyncthingShare\`, separate from the configuration directory.
 You can reuse your existing phone ID and PC pairing.
@@ -58,7 +58,38 @@ pausing the folder causes a new handshake before more data is exchanged.
 5. Add the printed **Phone device ID** to Syncthing as a remote device. It is the phone that dials the server, so no TCP listener or discovery on the phone is needed. Share a small, otherwise empty **Send & Receive** folder with the same folder ID. Allow the server's TCP sync port (normally 22000) on the trusted LAN firewall. Do not open the management GUI port or disable the firewall.
 6. Launch the Nokia application, select WLAN, and watch the log. It should show `WLAN: connection active`, `TCP connected; local IP ...`, `TLS verified: ... bep/1.0`, `Peer ClusterConfig confirmed`, `Sent index`. The header changes to `Connected - index sent` only at this stage. This confirms negotiation, not completion of every file. Try copying one small text file to `C:\SyncthingShare\` and a different small text file into the desktop folder. Keep the phone's clock correct for certificate validation.
 
-### Diagnostics (the new connection path)
+### Diagnosing a stalled connection on the N8
+
+Version 0.5.4 prepares the phone's TLS identity before opening the TCP
+socket. In 0.5.3 the last visible line could stay at `TCP connected` while
+the phone was still preparing the connection. The number of seconds in the
+status line counts time since the last log update while connecting.
+
+1. Keep the phone awake and the application open. If a step lasts 60 seconds,
+   record the last line and the elapsed time. The 40-second handshake deadline
+   starts at `TLS: start handshake`. It applies to network I/O and cannot
+   interrupt a blocked native call.
+2. `TLS: init crypto`, `TLS: seed secure RNG`, `TLS: phone certificate` and
+   `TLS: phone key` are local preparation steps. The PC may still show the N8
+   as disconnected here. `TCP: socket options` follows a successful TCP connection.
+3. `TLS: first send OK` means the phone submitted TLS data to the socket.
+   `TLS: PC replied` means the phone received data. Peer authentication still
+   has to complete. Look for `TLS verified` and then `Peer ClusterConfig confirmed`.
+4. Check Syncthing's **Actions > Logs** on the PC at the same time. If the
+   log reports that the peer does not support the certificate's signature
+   algorithms, check the device certificate. This SDK supports ECDSA and RSA
+   peer certificates. Fresh Syncthing 2.2.0 installations can use Ed25519,
+   which this client cannot negotiate. Keep the existing PC identity intact.
+
+In Windows Command Prompt, the following read-only check covers standard
+OpenSSL-Win64 and Syncthing installations. For custom paths, use the device
+certificate named `cert.pem` from the active Syncthing configuration directory.
+
+```bat
+"%ProgramFiles%\OpenSSL-Win64\bin\openssl.exe" x509 -in "%LOCALAPPDATA%\Syncthing\cert.pem" -noout -text | findstr /C:"Public Key Algorithm"
+```
+
+### Other diagnostics
 
 - WLAN Start error: access point selection, association, password, WLAN availability. The native `RConnection` owns an explicit WLAN connection and is kept open between TCP retries; it is not dependent on Open C/UDP discovery.
 - TCP connect error before TLS: server IP/port, WLAN routing/AP isolation, firewall or listener. A bind error `-14` for the *old inbound listener* is irrelevant in direct mode.
@@ -107,7 +138,7 @@ python3 vendor/host-tools/build_belle.py --sdk /ai/docker-migration/runtime/apps
 
 The helper checks the SDK, runs all three native host suites, builds the ARMv6
 executable, packages it and signs the result in
-`.symbian/package/SyncthingClient_v0.5.3_Belle_signed.sis`. If you already
+`.symbian/package/SyncthingClient_v0.5.4_Belle_signed.sis`. If you already
 selected another SDK in `sdk-location.json`, omit `--sdk`. It never generates
 or replaces phone keys. The equivalent manual steps follow.
 

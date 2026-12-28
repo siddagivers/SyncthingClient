@@ -52,9 +52,17 @@ absl::StatusOr<std::string> ReadSmall(std::u16string_view path) {
 }
 
 std::string TlsError(const char* operation, int err) {
-  char text[160];
+  // The Belle SDK may provide only the stub version of mbedtls_strerror.
+  char text[160] = {};
   mbedtls_strerror(err, text, sizeof(text));
-  return std::string(operation) + ": " + text + " (" + std::to_string(err) + ")";
+  std::string message(operation);
+  if (err == MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE) {
+    message += ": PC sent a fatal alert. Check PC logs";
+  } else if (text[0]) {
+    message += ": ";
+    message += text;
+  }
+  return message + " (" + std::to_string(err) + ")";
 }
 std::string CertId(const mbedtls_x509_crt& crt) {
   std::uint8_t digest[32];
@@ -153,6 +161,7 @@ class Socket {
     TUint32 a=TInetAddr(raw).Address();
     char buf[64]; std::snprintf(buf,sizeof(buf),"TCP connected; local IP %lu.%lu.%lu.%lu",(a>>24)&255,(a>>16)&255,(a>>8)&255,a&255);
     sink.OnLine(buf);
+    sink.OnLine("TCP: socket options");
     (void)socket_.SetOpt(KSoTcpKeepAlive,KSolInetTcp,1);
     (void)socket_.SetOpt(KSoTcpNoDelay,KSolInetTcp,1);
     return KErrNone;
@@ -201,7 +210,7 @@ class Socket {
 
 class TlsClient : public bep::ByteStream {
  public:
-  explicit TlsClient(Socket& socket):socket_(socket) {
+  TlsClient(Socket& socket, bep::StatusSink& sink):socket_(socket),sink_(sink) {
     mbedtls_ssl_init(&ssl_); mbedtls_ssl_config_init(&conf_);
     mbedtls_x509_crt_init(&local_); mbedtls_x509_crt_init(&peer_);
     mbedtls_pk_init(&key_); mbedtls_entropy_init(&entropy_); mbedtls_ctr_drbg_init(&rng_);
@@ -211,21 +220,31 @@ class TlsClient : public bep::ByteStream {
     mbedtls_pk_free(&key_); mbedtls_x509_crt_free(&peer_); mbedtls_x509_crt_free(&local_);
     mbedtls_ctr_drbg_free(&rng_); mbedtls_entropy_free(&entropy_);
   }
-  absl::Status Connect(const Config& cfg,bep::StatusSink& sink){
+  // Do the device-only work before opening TCP. A slow local initialization
+  // should not use up the peer's TLS handshake timeout.
+  absl::Status Prepare(const Config& cfg) {
     if (cfg.peer_id.size()!=32)
       return absl::UnauthenticatedError("missing PC Device ID");
-    if(psa_crypto_init()!=PSA_SUCCESS) return absl::InternalError("PSA crypto init failed (secure RNG unavailable?)");
+    sink_.OnLine("TLS: init crypto");
+    const auto status = psa_crypto_init();
+    if (status != PSA_SUCCESS)
+      return absl::InternalError("PSA crypto init failed: " + std::to_string(status));
+    sink_.OnLine("TLS: seed secure RNG");
     const unsigned char personalization[]="symbian-sync-direct";
     int r=mbedtls_ctr_drbg_seed(&rng_,mbedtls_entropy_func,&entropy_,personalization,sizeof(personalization)-1);
     if(r) return Error("secure RNG",r);
+    sink_.OnLine("TLS: phone certificate");
     r=mbedtls_x509_crt_parse(&local_,reinterpret_cast<const unsigned char*>(cfg.phone_cert.c_str()),cfg.phone_cert.size()+1);
     if(r) return Error("phone certificate",r);
     if (!cfg.peer_cert.empty()) {
+      sink_.OnLine("TLS: PC certificate");
       r=mbedtls_x509_crt_parse(&peer_,reinterpret_cast<const unsigned char*>(cfg.peer_cert.c_str()),cfg.peer_cert.size()+1);
       if(r) return Error("peer certificate",r);
     }
+    sink_.OnLine("TLS: phone key");
     r=mbedtls_pk_parse_key(&key_,reinterpret_cast<const unsigned char*>(cfg.phone_key.c_str()),cfg.phone_key.size()+1,nullptr,0,mbedtls_ctr_drbg_random,&rng_);
     if(r) return Error("phone private key",r);
+    sink_.OnLine("TLS: configure session");
     r=mbedtls_ssl_config_defaults(&conf_,MBEDTLS_SSL_IS_CLIENT,MBEDTLS_SSL_TRANSPORT_STREAM,MBEDTLS_SSL_PRESET_DEFAULT);
     if(r) return Error("TLS config",r);
     mbedtls_ssl_conf_rng(&conf_,mbedtls_ctr_drbg_random,&rng_);
@@ -251,16 +270,27 @@ class TlsClient : public bep::ByteStream {
     // remains mandatory and rejects any leaf other than the pinned one.
     r=mbedtls_ssl_set_hostname(&ssl_,nullptr);
     if(r) return Error("TLS peer identity setup",r);
-    mbedtls_ssl_set_bio(&ssl_,&socket_,Send,Recv,nullptr);
+    mbedtls_ssl_set_bio(&ssl_,this,Send,Recv,nullptr);
+    return absl::OkStatus();
+  }
+
+  absl::Status Handshake() {
+    sink_.OnLine("TLS: start handshake");
     socket_.deadline=absl::Now()+absl::Seconds(40);
-    sink.OnLine("TLS: client handshake + certificate pin");
-    do{r=mbedtls_ssl_handshake(&ssl_);}while((r==MBEDTLS_ERR_SSL_WANT_READ||r==MBEDTLS_ERR_SSL_WANT_WRITE)&&absl::Now()<socket_.deadline);
+    int r;
+    do {
+      r = mbedtls_ssl_handshake(&ssl_);
+      if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE) break;
+      if (absl::Now() >= socket_.deadline)
+        return absl::DeadlineExceededError("TLS handshake timeout (40s)");
+    } while (true);
     if (mismatch_) return absl::UnauthenticatedError("TLS: PC Device ID mismatch");
+    if (date_error_) return absl::UnauthenticatedError("TLS: check phone date and PC certificate dates");
     if(r) return Error("TLS handshake",r);
     if(mbedtls_ssl_get_verify_result(&ssl_)!=0 || !verified_) return absl::UnauthenticatedError("peer certificate not verified");
     const char* negotiated=mbedtls_ssl_get_alpn_protocol(&ssl_);
     if(!negotiated || std::strcmp(negotiated,"bep/1.0")!=0) return absl::FailedPreconditionError("peer did not negotiate bep/1.0");
-    sink.OnLine(std::string("TLS verified: ")+mbedtls_ssl_get_version(&ssl_)+" bep/1.0");
+    sink_.OnLine(std::string("TLS verified: ")+mbedtls_ssl_get_version(&ssl_)+" bep/1.0");
     return absl::OkStatus();
   }
   absl::StatusOr<size_t> Read(std::span<std::uint8_t> out,absl::Time deadline) override {
@@ -292,24 +322,47 @@ class TlsClient : public bep::ByteStream {
       return MBEDTLS_ERR_X509_CERT_VERIFY_FAILED;
     }
     *flags &= ~MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+    self->date_error_ = (*flags & (MBEDTLS_X509_BADCERT_EXPIRED | MBEDTLS_X509_BADCERT_FUTURE)) != 0;
     self->verified_=(*flags==0);
     return 0;
   }
   static int Send(void* ctx,const unsigned char* data,size_t n){
-    auto* s=static_cast<Socket*>(ctx); s->last_error=s->Send(data,n);
-    if(s->last_error==KErrNone)return static_cast<int>(n);
+    auto* self = static_cast<TlsClient*>(ctx);
+    auto* s = &self->socket_;
+    s->last_error=s->Send(data,n);
+    if (s->last_error==KErrNone) {
+      if (!self->sent_ && n) {
+        self->sent_=true;
+        self->sink_.OnLine("TLS: first send OK");
+      }
+      return static_cast<int>(n);
+    }
     return s->last_error==KErrTimedOut?MBEDTLS_ERR_SSL_TIMEOUT:MBEDTLS_ERR_NET_SEND_FAILED;
   }
   static int Recv(void* ctx,unsigned char* data,size_t n){
-    auto* s=static_cast<Socket*>(ctx);size_t got=0;s->last_error=s->Recv(data,n,&got);
-    if(s->last_error==KErrNone)return static_cast<int>(got);
+    auto* self = static_cast<TlsClient*>(ctx);
+    auto* s = &self->socket_;
+    size_t got=0;s->last_error=s->Recv(data,n,&got);
+    if(s->last_error==KErrNone) {
+      if (!self->received_ && got) {
+        self->received_=true;
+        self->sink_.OnLine("TLS: PC replied");
+      }
+      return static_cast<int>(got);
+    }
     // A scheduled BEP ping/rescan is a resumable read boundary, not a
     // fatal TLS error. An interrupted BEP frame still closes the session.
     return s->last_error==KErrTimedOut ? MBEDTLS_ERR_SSL_WANT_READ
                                        : MBEDTLS_ERR_NET_RECV_FAILED;
   }
-  absl::Status Error(const char* stage,int r){return absl::UnavailableError(TlsError(stage,r)+"; socket="+std::to_string(socket_.last_error));}
+  absl::Status Error(const char* stage,int r){
+    auto message = TlsError(stage,r);
+    if (socket_.last_error != 0) message += " socket=" + std::to_string(socket_.last_error);
+    return absl::UnavailableError(message);
+  }
   Socket& socket_;
+  bep::StatusSink& sink_;
+  bool sent_=false, received_=false, date_error_=false;
   mbedtls_ssl_context ssl_;mbedtls_ssl_config conf_;mbedtls_x509_crt local_,peer_;mbedtls_pk_context key_;mbedtls_entropy_context entropy_;mbedtls_ctr_drbg_context rng_;
   std::string pin_;bool verified_=false, mismatch_=false;
 };
@@ -372,14 +425,21 @@ void Run(const Config& cfg,bep::FolderSource& folder,bep::StatusSink& sink,const
     if(e!=KErrNone){state.store(2);sink.OnLine("WLAN Start failed: "+std::to_string(e));Delay(stop,15);continue;}
     int failures=0;
     while(!stop.load()&&failures<3){
-      state.store(1);sink.OnLine("TCP connecting "+cfg.host+":"+std::to_string(cfg.port));
-      Socket socket(stop);e=socket.Open(wlan,cfg,sink);
+      state.store(1);
+      sink.OnLine("TLS: prepare");
+      Socket socket(stop);
+      TlsClient tls(socket,sink);
+      auto s=tls.Prepare(cfg);
+      if(!s.ok()){++failures;state.store(2);sink.OnLine(std::string(s.message()));Delay(stop,10);continue;}
+      if(stop.load()) break;
+      sink.OnLine("TCP connecting "+cfg.host+":"+std::to_string(cfg.port));
+      e=socket.Open(wlan,cfg,sink);
       if(e!=KErrNone){++failures;state.store(2);sink.OnLine("TCP connect failed: "+std::to_string(e));Delay(stop,5*failures);continue;}
-      TlsClient tls(socket);auto s=tls.Connect(cfg,sink);
+      s=tls.Handshake();
       if(!s.ok()){++failures;state.store(2);sink.OnLine(std::string(s.message()));Delay(stop,10);continue;}
       state.store(3);failures=0;
       bep::SessionConfig session;
-      session.folder_id=cfg.folder;session.device_name="SymbianSync";session.client_name="syncthing-symbian";session.client_version="0.5.3";
+      session.folder_id=cfg.folder;session.device_name="SymbianSync";session.client_name="syncthing-symbian";session.client_version="0.5.4";
       session.local_device_id=cfg.local_id;session.peer_device_id=cfg.peer_id;
       for(int i=0;i<8;++i)session.version_counter_id=(session.version_counter_id<<8)|static_cast<unsigned char>(cfg.local_id[i]);
       bep::Session protocol(tls,sink,folder,session);

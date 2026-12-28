@@ -208,7 +208,7 @@ class SymbianFolderSource : public bep::FolderSource {
 
 // Shown in the window header so a screenshot alone proves which build is
 // installed on the phone. Keep in sync with [package] version in symbian.toml.
-constexpr char kBuildTag[] = "v0.5.3";
+constexpr char kBuildTag[] = "v0.5.4";
 // Process-lifetime configuration/state: workers can be completing a native RPC on Exit.
 direct::Config* g_direct=nullptr;
 std::string g_config_error;
@@ -275,7 +275,8 @@ void WrapText(CFont* absl_nonnull font, std::string_view text, int max_width,
 }
 
 void Draw(CWindowGc* absl_nonnull gc, CFont* absl_nonnull font, TSize size,
-          const std::vector<std::string>& lines, const std::string& device_id) {
+          const std::vector<std::string>& lines, const std::string& device_id,
+          absl::Time last_progress) {
   gc->SetPenStyle(CGraphicsContext::ENullPen);
   gc->SetBrushStyle(CGraphicsContext::ESolidBrush);
   gc->SetBrushColor(TRgb(0x001c2430));
@@ -343,6 +344,12 @@ void Draw(CWindowGc* absl_nonnull gc, CFont* absl_nonnull font, TSize size,
              lstate == 3 ? "TLS OK - preparing sync" :
              lstate == 2 ? "Sync stopped - retrying" :
              lstate == 1 ? "TCP/TLS connecting" : "Starting WLAN";
+    if (lstate == 1 || lstate == 3) {
+      // The UI can keep displaying elapsed time while the worker is in a
+      // synchronous native call, even before the handshake timer starts.
+      auto elapsed = absl::ToInt64Seconds(absl::Now() - last_progress);
+      if (elapsed >= 1) status += " " + std::to_string(elapsed) + "s";
+    }
   }
   Text(gc, status, 16, y);
   y += id_step;
@@ -444,6 +451,7 @@ TInt RunWindow(RWsSession* absl_nonnull session,
 
   bool running = true;
   bool focused = true;
+  auto last_progress = absl::Now();
   group.SetOrdinalPosition(0);
   window.SetExtent(TPoint(0, 0), size);
   window.SetVisible(ETrue);
@@ -466,6 +474,7 @@ TInt RunWindow(RWsSession* absl_nonnull session,
     for (int i = 0; i < polls; ++i) {
       std::vector<std::string> fresh = queue->Drain();
       if (!fresh.empty()) {
+        last_progress = absl::Now();
         for (auto& line : fresh) {
           if (lines.size() >= static_cast<std::size_t>(kMaxStatusLines)) {
             lines.erase(lines.begin());
@@ -550,7 +559,7 @@ TInt RunWindow(RWsSession* absl_nonnull session,
       if (redraw.Handle() == 2) {
         window.BeginRedraw(redraw.Rect());
         gc->Activate(window);
-        Draw(gc, font, size, lines, device_id);
+        Draw(gc, font, size, lines, device_id, last_progress);
         gc->Deactivate();
         window.EndRedraw();
       }

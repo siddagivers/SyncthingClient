@@ -11,7 +11,7 @@ uid = 0xe6c777be
 name = "syncthing_client"
 vendor = "Local development"
 executable_name = "syncthing_client.exe"
-version = [0, 5, 3]
+version = [0, 5, 4]
 
 [application]
 caption = "syncthing_client"
