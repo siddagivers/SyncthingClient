@@ -21,6 +21,7 @@
 #include <mbedtls/net_sockets.h>
 #include <psa/crypto.h>
 #include "config_files.h"
+#include "share_storage.h"
 #include "crypto_startup.h"
 #include "proto/sha256.h"
 #include "proto/deviceid.h"
@@ -360,6 +361,23 @@ class TlsClient : public bep::ByteStream {
 };
 } // namespace
 
+absl::StatusOr<std::string> LoadSharePath(std::string_view config_dir) {
+  const auto preference = WidePath(config_dir) + u"share-path.txt";
+  auto path = ReadSmall(preference);
+  if (path.ok()) {
+    while (!path->empty() && (path->back() == '\r' || path->back() == '\n')) path->pop_back();
+    return SharePath(*path);
+  }
+  if (!absl::IsNotFound(path.status())) return StorageError(path.status(), preference);
+  // Preserve a previously synced C: folder. Earlier versions that never
+  // got as far as saving an index should start on mass memory.
+  auto old = symbian::api::storage::ReadOnlyFile::Open(WidePath(kOldShare) + u".symbian-sync-state");
+  if (old.ok()) return std::string(kOldShare);
+  const int e = symbian::NativeErrorFromStatus(old.status());
+  if (e != KErrNotFound && e != KErrPathNotFound) return StorageError(old.status(), WidePath(kOldShare));
+  return std::string(kDefaultShare);
+}
+
 absl::StatusOr<Config> LoadConfig(){
   ConfigFiles files(ReadSmall);
   auto settings = files.ReadSettings();
@@ -436,7 +454,7 @@ void Run(const Config& cfg,bep::FolderSource& folder,bep::StatusSink& sink,const
       if(!s.ok()){++failures;state.store(Phase::kRetrying);sink.OnLine(std::string(s.message()));Delay(stop,10);continue;}
       state.store(Phase::kSyncing);failures=0;
       bep::SessionConfig session;
-      session.folder_id=cfg.folder;session.device_name="SymbianSync";session.client_name="syncthing-symbian";session.client_version="0.5.5";
+      session.folder_id=cfg.folder;session.device_name="SymbianSync";session.client_name="syncthing-symbian";session.client_version="0.5.6";
       session.local_device_id=cfg.local_id;session.peer_device_id=cfg.peer_id;
       for(int i=0;i<8;++i)session.version_counter_id=(session.version_counter_id<<8)|static_cast<unsigned char>(cfg.local_id[i]);
       bep::Session protocol(tls,sink,folder,session);

@@ -1,15 +1,45 @@
 # Syncthing Client for Symbian Belle / Anna (ARMv6)
 
-**0.5.5 N8 test build.** This native Symbian C++ client
+**0.5.6 N8 test build.** This native Symbian C++ client
 connects to a Syncthing peer over WLAN using TCP, TLS and BEP.
 
-## Upgrading from 0.5.1 through 0.5.4
+## Upgrading from 0.5.1 through 0.5.5
 
-Exit the client and open the signed SIS in File Manager. The 0.5.5 release
-uses the same app UID and signing certificate as the 0.5.2 through 0.5.4 Belle releases.
-Leave your configuration where it is. Keep the hidden state file in
-`C:\SyncthingShare\`, separate from the configuration directory.
-You can reuse your existing phone ID and PC pairing.
+Exit the client. Make sure the N8 can write to `E:` (disconnect USB mass
+storage mode), then open the signed SIS in File Manager. The 0.5.6 release
+uses the same app UID and signing certificate as the 0.5.2 through 0.5.5
+Belle releases. Keep your configuration, phone ID and PC pairing.
+
+The 0.5.5 client could disconnect immediately after `Peer ClusterConfig
+confirmed` with native error `-12` when the sync folder was missing.
+Version 0.5.6 creates the folder before opening `.symbian-sync-state`.
+The SIS installs a small marker at
+`E:\SyncthingShare\.symbian-sync-folder-e6c777be` to create the default
+directory. The app skips this marker during sync. The installer owns only
+the marker in the share.
+
+### Choosing the local folder
+
+Fresh installs use `E:\SyncthingShare\`. An upgrade with an existing
+`C:\SyncthingShare\.symbian-sync-state` keeps using that folder unless
+you choose another. Tap **Settings** at the bottom of the screen, choose
+**C:**, **E:** or **F:**, and edit the folder name. Tap **Next**, check
+the full path, then tap **Save & exit**. Reopen the app to sync there.
+Saving creates the directory and writes `share-path.txt` beside
+`settings.txt`. Files and sync history stay in the old folder. Use a
+dedicated test directory since files already in the new folder can sync
+to the PC.
+
+### Connecting other devices
+
+The N8 connects to one configured device and syncs one folder. **Settings**
+changes the local path. To share with more devices through the PC, pair them
+with the PC using **Add Remote Device** if needed, then select the folder
+on the PC, open **Edit → Sharing**, select the other devices and save.
+Accept the share on each device. The PC must run Syncthing to exchange
+changes with the phone. Keep a single `peer_id` in the phone configuration.
+
+### Configuration files
 
 The app looks for `C:\Data\SyncthingConfig\settings.txt` first. If that file
 or its directory is missing, it tries `C:\SyncthingConfig\settings.txt`.
@@ -29,7 +59,7 @@ pausing the folder causes a new handshake before more data is exchanged.
 
 ## First installation on Nokia N8
 
-1. Install the signed development SIS. If Symbian rejects upgrading because the signer differs from the old test package, exit and uninstall only the old application; back up shared data first. Do not remove `C:\SyncthingShare` or an existing phone identity.
+1. Ensure E: is writable and install the signed development SIS. If Symbian rejects upgrading because the signer differs from the old test package, exit and uninstall only the old application; back up shared data first. Do not remove `C:\SyncthingShare` or an existing phone identity.
 2. On the PC, open Syncthing → Actions → Show ID and copy the full Device ID. Identify the LAN IPv4 address and TCP sync port. The web interface uses a separate port. This SDK supports ECDSA/RSA certificates. Ed25519 certificates still require a different TLS implementation.
 3. Run this from the repository with Python 3 and OpenSSL. Substitute your PC address, full ID (eight groups of seven) and shared folder ID.
 
@@ -56,7 +86,7 @@ pausing the folder causes a new handshake before more data is exchanged.
 
    `iap=0` asks the phone to choose a WLAN access point. If a valid numeric WLAN IAP ID is known, set it here for unattended reconnects. An IAP is not the Wi-Fi password, SSID or IP address. Start with a manually connected WLAN and an unlocked screen.
 5. Add the printed **Phone device ID** to Syncthing as a remote device. It is the phone that dials the server, so no TCP listener or discovery on the phone is needed. Share a small, otherwise empty **Send & Receive** folder with the same folder ID. Allow the server's TCP sync port (normally 22000) on the trusted LAN firewall. Do not open the management GUI port or disable the firewall.
-6. Launch the Nokia application, select WLAN, and watch the log. It should show `TLS: crypto ready`, `WLAN: connection active`, `TCP connected; local IP ...`, `TLS verified: ... bep/1.0`, `Peer ClusterConfig confirmed`, `Sent index`. The header changes to `Connected - index sent` only at this stage. This confirms negotiation, not completion of every file. Try copying one small text file to `C:\SyncthingShare\` and a different small text file into the desktop folder. Keep the phone's clock correct for certificate validation.
+6. Launch the Nokia application, select WLAN, and watch the log. It should show `TLS: crypto ready`, `WLAN: connection active`, `TCP connected; local IP ...`, `TLS verified: ... bep/1.0`, `Peer ClusterConfig confirmed`, `Sent index`. The header changes to `Connected - index sent` only at this stage. This confirms negotiation, not completion of every file. Try copying one small text file to `E:\SyncthingShare\` and a different small text file into the desktop folder. Keep the phone's clock correct for certificate validation.
 
 ### Diagnosing a stalled connection on the N8
 
@@ -103,10 +133,10 @@ certificate named `cert.pem` from the active Syncthing configuration directory.
 
 ## Sync status and limitations
 
-- This implementation supports file upload and download, SHA-256 checks per received block, temporary-file staging, cached version metadata, periodic rescan, and non-conflicting file updates. An existing locally altered file is not intentionally overwritten; concurrent versions are logged for manual resolution. No explicit deletion/tombstone propagation, no symlink support, and no automatic conflict resolution. Use a disposable test folder, not a production folder. The Symbian FAT filesystem is case-insensitive; files >2 GiB and very large index/block messages are unsupported. Hidden files/dirs are skipped. The share path remains `C:\SyncthingShare\`.
+- This implementation supports file upload and download, SHA-256 checks per received block, temporary-file staging, cached version metadata, periodic rescan, and non-conflicting file updates. An existing locally altered file is not intentionally overwritten; concurrent versions are logged for manual resolution. No explicit deletion/tombstone propagation, no symlink support, and no automatic conflict resolution. Use a disposable test folder, not a production folder. The Symbian FAT filesystem is case-insensitive; files >2 GiB and very large index/block messages are unsupported. Hidden files/dirs are skipped.
 - The client uses pinned device certificates and mutual TLS (TLS 1.3, ALPN `bep/1.0`) in **outbound** direct mode. It will not accept an invalid/missing configuration and silently fall back to the shared embedded test identity. The embedded test fixture is used only by the historical host harness.
 - Certificate/private key live in a user-readable directory on the test device. Protect the phone and its backup; production deployment should use the application's private data cage.
-- The SDK secure random provider and complete sync path still need testing on a physical N8. This release is not a full Syncthing daemon replacement.
+- Version 0.5.5 reached TLS verification and folder confirmation on an N8. Installation, folder selection and file transfer in 0.5.6 still need confirmation on the phone. This release is not a full Syncthing daemon replacement.
 
 ## On-phone acceptance test
 
@@ -140,9 +170,9 @@ On the original Linux development host with Python 3.11+, g++, the
 python3 vendor/host-tools/build_belle.py --sdk /ai/docker-migration/runtime/apps/opencode/build-tools/symbian/sdk
 ```
 
-The helper checks the SDK, runs all four native host suites, builds the ARMv6
+The helper checks the SDK, runs all five native host suites, builds the ARMv6
 executable, packages it and signs the result in
-`.symbian/package/SyncthingClient_v0.5.5_Belle_signed.sis`. If you already
+`.symbian/package/SyncthingClient_v0.5.6_Belle_signed.sis`. If you already
 selected another SDK in `sdk-location.json`, omit `--sdk`. It never generates
 or replaces phone keys. The equivalent manual steps follow.
 
@@ -155,12 +185,18 @@ SDK 0.3.0 with EKA2 ARM EABI streams, storage, timer and Mbed TLS libraries. Set
 ```sh
 symbian app build --project .
 symbian package --project . --artifact .symbian/build/syncthing_client.exe
-symbian signing sign --identity dev-local --destination .symbian/package/syncthing_client_signed.sis .symbian/package/syncthing_client.sis
+python3 vendor/host-tools/package_share.py .symbian/package/syncthing_client.sis .symbian/package/SyncthingClient_v0.5.6_Belle_signed.sis --identity dev-local
 ```
+
+Use Python with the SDK's `symbian` module installed and OpenSSL on PATH.
+SDK 0.3.0 restricts its package inspector to application resources. The
+packaging helper checks the four-file unsigned package, compares its
+signing output against the SDK before adding the marker, and verifies the
+five-file SIS checksums, payloads, certificate and signature.
 
 The `dev-local` signing identity is machine-specific. For fresh development signing, create one with `symbian signing create --identity dev-local --common-name 'Syncthing development'`.
 
-Run the host crypto startup, configuration, codec and session tests with the SDK installed.
+Run the host storage and settings, crypto startup, configuration, codec and session tests with the SDK installed.
 
 ```sh
 SDK=/ai/docker-migration/runtime/apps/opencode/build-tools/symbian/sdk

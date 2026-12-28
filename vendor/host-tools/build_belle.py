@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a signed development SIS with the native SDK used for Belle 0.5.1."""
+"""Build a signed development SIS with the native SDK used for Belle."""
 import argparse
 import json
 from pathlib import Path
@@ -44,8 +44,9 @@ def main():
     subprocess.run([cli, "app", "build", "--project", "."], cwd=ROOT, check=True)
     subprocess.run([cli, "package", "--project", ".", "--artifact",
                     ".symbian/build/syncthing_client.exe"], cwd=ROOT, check=True)
-    subprocess.run([cli, "signing", "sign", "--identity", args.identity,
-                    "--destination", str(output), str(package / "syncthing_client.sis")],
+    subprocess.run([sys.executable, "vendor/host-tools/package_share.py",
+                    str(package / "syncthing_client.sis"), str(output),
+                    "--identity", args.identity],
                    cwd=ROOT, check=True)
     if not output.is_file() or not output.stat().st_size:
         sys.exit("No signed package was produced")

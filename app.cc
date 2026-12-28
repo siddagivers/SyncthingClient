@@ -27,6 +27,7 @@
 #include <f32file.h>
 
 #include "direct_client.h"
+#include "share_storage.h"
 #include "proto/deviceid.h"
 #include "proto/session.h"
 #include "proto/sha256.h"
@@ -36,8 +37,10 @@ namespace {
 
 // ---- Configuration ----------------------------------------------------------
 
-// Served directory on the phone (File Server path, UTF-16).
-const std::u16string kShareRoot = u"C:\\SyncthingShare\\";
+// Set once before the worker starts. Saving a different folder takes effect
+// on next launch so an in-flight download never changes its destination.
+std::string g_share_path = direct::kDefaultShare;
+std::string g_share_error;
 
 constexpr int kMaxStatusLines = 160;
 
@@ -97,7 +100,7 @@ class SymbianFolderSource : public bep::FolderSource {
   explicit SymbianFolderSource(std::u16string root) : root_(std::move(root)) {}
   ~SymbianFolderSource() override { AbortReceive(); }
   absl::Status Scan(std::vector<Entry>* out) override {
-    auto s=symbian::api::storage::CreateDirectories(root_);if(!s.ok())return s;
+    auto s=direct::EnsureShare(root_);if(!s.ok())return s;
     return ScanDir(root_,"",out);
   }
   absl::StatusOr<std::vector<std::uint8_t>> ReadBlock(const std::string& name,std::uint64_t offset,std::uint32_t size) override {
@@ -115,12 +118,28 @@ class SymbianFolderSource : public bep::FolderSource {
   }
   bool CanReceive() const override { return true; }
   absl::Status LoadState(bep::Index* out) override {
-    auto f=symbian::api::storage::ReadOnlyFile::Open(root_+u".symbian-sync-state");
-    if(!f.ok()){if(f.status().code()==absl::StatusCode::kNotFound)return absl::OkStatus();return f.status();}
-    auto n=f->Size();if(!n.ok())return n.status();if(*n>8*1024*1024)return absl::ResourceExhaustedError("sync state too large");
-    std::string data(static_cast<size_t>(*n),'\0');
-    for(size_t done=0;done<data.size();){auto len=std::min<size_t>(32768,data.size()-done);auto r=f->ReadAt(done,std::span<std::byte>(reinterpret_cast<std::byte*>(data.data()+done),len));if(!r.ok())return r.status();if(!*r||*r>len)return absl::DataLossError("short state read");done+=*r;}
-    bep::ProtoReader reader(data);if(!bep::DecodeIndex(&reader,out))return absl::DataLossError("invalid sync state");return absl::OkStatus();
+    return direct::LoadShareState(root_, out);
+  }
+  static absl::Status SavePath(std::string_view config_dir, const std::string& path) {
+    using namespace symbian::api::storage;
+    auto valid = direct::SharePath(path);
+    if (!valid.ok()) return valid.status();
+    auto status = direct::EnsureShare(direct::WidePath(*valid));
+    if (!status.ok()) return status;
+    const auto config = direct::WidePath(config_dir);
+    status = CreateDirectories(config);
+    if (!status.ok() && !absl::IsAlreadyExists(status)) return status;
+    const auto dest = config + u"share-path.txt";
+    const auto temp = dest + u".tmp";
+    {
+      auto file = WritableFile::Open(temp, WriteMode::kReplaceExisting);
+      if (!file.ok()) return file.status();
+      status = file->WriteAt(0, std::as_bytes(std::span(valid->data(), valid->size())));
+      if (!status.ok()) return status;
+      status = file->Flush();
+      if (!status.ok()) return status;
+    }
+    return Rename(temp, dest, true);
   }
   absl::Status SaveState(const bep::Index& idx) override {
     bep::ProtoWriter w;bep::EncodeIndex(&w,idx);if(w.size()>8*1024*1024)return absl::ResourceExhaustedError("sync state too large");
@@ -209,11 +228,15 @@ class SymbianFolderSource : public bep::FolderSource {
 
 // Shown in the window header so a screenshot alone proves which build is
 // installed on the phone. Keep in sync with [package] version in symbian.toml.
-constexpr char kBuildTag[] = "v0.5.5";
+constexpr char kBuildTag[] = "v0.5.6";
 // Process-lifetime configuration/state: workers can be completing a native RPC on Exit.
 direct::Config* g_direct=nullptr;
 std::string g_config_error;
 std::atomic<bool> g_stop{false};
+
+std::string ConfigDir() {
+  return g_direct ? g_direct->directory : R"(C:\Data\SyncthingConfig\)";
+}
 
 // ---- UI (based on the SDK smoke-app window pattern) ------------------------------
 
@@ -273,6 +296,62 @@ void WrapText(CFont* absl_nonnull font, std::string_view text, int max_width,
     while (start < text.size() && text[start] == ' ') ++start;
   }
   if (out.empty()) out.emplace_back();
+}
+
+void DrawSettings(CWindowGc* absl_nonnull gc, CFont* absl_nonnull font,
+                  TSize size, const direct::FolderEditor& editor) {
+  const int w = size.iWidth, h = size.iHeight;
+  const int step = h >= 480 ? 26 : 18;
+  gc->SetPenStyle(CGraphicsContext::ENullPen);
+  gc->SetBrushStyle(CGraphicsContext::ESolidBrush);
+  gc->SetBrushColor(TRgb(0x001c2430));
+  gc->DrawRect(TRect(0, 0, w, h));
+  gc->UseFont(font);
+  gc->SetPenStyle(CGraphicsContext::ESolidPen);
+  gc->SetPenColor(TRgb(0x00ffffff));
+  auto center = [&](std::string_view label, int y) {
+    Text(gc, label, std::max(2, (w-TextWidthPx(font, label))/2), y);
+  };
+  auto paragraph = [&](std::string_view text, int& y, int end) {
+    std::vector<std::string> lines;
+    WrapText(font, text, w-28, lines);
+    for (const auto& line : lines) {
+      if (y > end) break;
+      Text(gc, line, 14, y);
+      y += step;
+    }
+  };
+  if (editor.page == direct::FolderEditor::Page::kEdit) {
+    center("Settings - sync folder", h/16 + 4);
+    std::string shown = editor.path;
+    while (shown.size()>4 && TextWidthPx(font,shown)>w-32) shown.erase(3,1);
+    if (shown != editor.path) shown.insert(3,"...");
+    center(shown, h*27/100);
+    gc->SetPenColor(TRgb(editor.error.empty() ? 0x008ad9ed : 0x00ffbe81));
+    center(editor.error.empty() ? "Choose drive and path" : editor.error, h*34/100);
+  } else {
+    center("Use this sync folder?", h/12);
+    int y = h/12 + step + 6;
+    gc->SetPenColor(TRgb(0x008ad9ed));
+    paragraph(editor.path, y, h/2);
+    y += step/2;
+    gc->SetPenColor(TRgb(0x00ffffff));
+    paragraph("Files here will sync with the PC. Existing files in the old folder stay there. Reopen the app after saving.", y, h-FooterHeight(size)-10);
+    if (!editor.error.empty()) {
+      gc->SetPenColor(TRgb(0x00ffbe81));
+      y += 6;
+      paragraph(editor.error, y, h-FooterHeight(size)-6);
+    }
+  }
+  editor.Buttons(w, h, [&](int l, int t, int r, int b, std::string_view label, bool active) {
+    gc->SetPenStyle(CGraphicsContext::ENullPen);
+    gc->SetBrushColor(TRgb(active ? 0x00026b76 : 0x0036465b));
+    gc->DrawRect(TRect(l+1,t+1,r-1,b-1));
+    gc->SetPenStyle(CGraphicsContext::ESolidPen);
+    gc->SetPenColor(TRgb(0x00ffffff));
+    Text(gc, label, l+std::max(1,(r-l-TextWidthPx(font,label))/2), (t+b)/2+step/3);
+  });
+  gc->DiscardFont();
 }
 
 void Draw(CWindowGc* absl_nonnull gc, CFont* absl_nonnull font, TSize size,
@@ -340,6 +419,8 @@ void Draw(CWindowGc* absl_nonnull gc, CFont* absl_nonnull font, TSize size,
   std::string status;
   if (!g_config_error.empty()) {
     status = "CONFIG ERROR - see log";
+  } else if (!g_share_error.empty()) {
+    status = "Check folder in Settings";
   } else if (g_direct) {
     // Keep the last stage visible if a native call stops making progress.
     const auto elapsed = absl::ToInt64Seconds(absl::Now() - last_progress);
@@ -360,8 +441,16 @@ void Draw(CWindowGc* absl_nonnull gc, CFont* absl_nonnull font, TSize size,
   }
   Text(gc, status, 16, y);
   y += id_step;
-  Text(gc, g_direct ? "Server: " + g_direct->host + ":" + std::to_string(g_direct->port)
-                    : "WLAN: not started", 16, y);
+  std::string detail = g_direct ? "Server: " + g_direct->host + ":" + std::to_string(g_direct->port)
+                                : "WLAN: not started";
+  if (phase == Phase::kConnected || phase == Phase::kStartupFailed) {
+    detail = "Local: " + g_share_path;
+    if (TextWidthPx(font,detail) > size.iWidth-32) {
+      while (detail.size()>1 && TextWidthPx(font,detail+"...")>size.iWidth-32) detail.pop_back();
+      detail += "...";
+    }
+  }
+  Text(gc, detail, 16, y);
   for (int i = start; i < count; ++i) {
     Text(gc, wrapped[static_cast<std::size_t>(i)], 16,
          first_line + (i - start) * line_height);
@@ -369,6 +458,7 @@ void Draw(CWindowGc* absl_nonnull gc, CFont* absl_nonnull font, TSize size,
   gc->SetBrushColor(TRgb(0x00406080));
   gc->DrawRect(TRect(0, size.iHeight - footer, size.iWidth, size.iHeight));
   Text(gc, "Clear", 20, size.iHeight - (compact ? 10 : 24));
+  Text(gc, "Settings", (size.iWidth - TextWidthPx(font, "Settings"))/2, size.iHeight - (compact ? 10 : 24));
   Text(gc, "Exit", size.iWidth - 76, size.iHeight - (compact ? 10 : 24));
   gc->DiscardFont();
 }
@@ -405,16 +495,28 @@ TInt RunWindow(RWsSession* absl_nonnull session,
 
   std::string device_id = g_config_error.empty()?bep::DeviceIdString(digest):"Not configured";
   std::vector<std::string> lines;
+  direct::FolderEditor editor;
   // The worker can still be completing a native RPC on exit.
   auto* worker = new symbian::concurrency::WorkerExecutor();
   if (!g_config_error.empty()) {
     queue->Push(g_config_error);
+  } else if (!g_share_error.empty()) {
+    queue->Push(g_share_error);
   } else if (g_direct) {
     queue->Push("Config: " + g_direct->directory);
     queue->Push("Direct WLAN mode (no broadcast needed)");
     (void)worker->PostFiber([queue]() {
       QueueSink sink(queue);
-      SymbianFolderSource source(kShareRoot);
+      auto root = direct::WidePath(g_share_path);
+      sink.OnLine("Local: " + g_share_path);
+      auto ready = direct::EnsureShare(root);
+      if (!ready.ok()) {
+        g_connection_state.store(Phase::kStartupFailed);
+        sink.OnLine("Folder unavailable. Open Settings.");
+        sink.OnLine(ready.message());
+        return;
+      }
+      SymbianFolderSource source(std::move(root));
       direct::Run(*g_direct, source, sink, g_stop, g_connection_state);
     }, 256 * 1024);
   }
@@ -519,6 +621,13 @@ TInt RunWindow(RWsSession* absl_nonnull session,
           running = false;
           break;
         case EEventKey:
+          if (editor.page != direct::FolderEditor::Page::kClosed) {
+            if (event.Key()->iCode == EKeyEscape || event.Key()->iCode == EKeyDevice1) {
+              editor.Back();
+              window.Invalidate();
+            }
+            break;
+          }
           if (event.Key()->iCode == EKeyEscape ||
               event.Key()->iCode == EKeyDevice1) {
             running = false;
@@ -537,9 +646,19 @@ TInt RunWindow(RWsSession* absl_nonnull session,
           if (focused && event.Handle() == 2 &&
               event.Pointer()->iType == TPointerEvent::EButton1Down) {
             const TPoint position = event.Pointer()->iPosition;
-            if (position.iY >= size.iHeight - FooterHeight(size)) {
-              if (position.iX >= size.iWidth / 2) {
+            if (editor.page != direct::FolderEditor::Page::kClosed) {
+              if (editor.Tap(position.iX, position.iY, size.iWidth, size.iHeight)) {
+                auto saved = SymbianFolderSource::SavePath(ConfigDir(), editor.path);
+                if (saved.ok()) running = false;
+                else editor.error = "Save failed: " + std::string(saved.message());
+              }
+              window.Invalidate();
+            } else if (position.iY >= size.iHeight - FooterHeight(size)) {
+              if (position.iX >= 2*size.iWidth / 3) {
                 running = false;
+              } else if (position.iX >= size.iWidth / 3) {
+                editor.Open(g_share_path);
+                window.Invalidate();
               } else {
                 cancel_tasks();
                 lines.clear();
@@ -566,7 +685,10 @@ TInt RunWindow(RWsSession* absl_nonnull session,
       if (redraw.Handle() == 2) {
         window.BeginRedraw(redraw.Rect());
         gc->Activate(window);
-        Draw(gc, font, size, lines, device_id, last_progress);
+        if (editor.page == direct::FolderEditor::Page::kClosed)
+          Draw(gc, font, size, lines, device_id, last_progress);
+        else
+          DrawSettings(gc, font, size, editor);
         gc->Deactivate();
         window.EndRedraw();
       }
@@ -607,6 +729,10 @@ int main() {
   } else {
     g_config_error = "Configuration: " + std::string(config.status().message());
   }
+
+  auto path = direct::LoadSharePath(ConfigDir());
+  if (path.ok()) g_share_path = *path;
+  else g_share_error = "Sync folder: " + std::string(path.status().message());
 
   RWsSession session;
   TInt result = session.Connect();

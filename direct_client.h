@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include "absl/status/statusor.h"
 #include "proto/session.h"
 
@@ -20,6 +21,7 @@ struct Config {
 };
 // Missing or invalid settings fails closed, without falling back to a test key.
 absl::StatusOr<Config> LoadConfig();
+absl::StatusOr<std::string> LoadSharePath(std::string_view config_dir);
 void Run(const Config& cfg, bep::FolderSource& folder, bep::StatusSink& sink,
          const std::atomic<bool>& stop, std::atomic<Phase>& state);
 }
