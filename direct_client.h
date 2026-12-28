@@ -7,6 +7,10 @@
 #include "proto/session.h"
 
 namespace direct {
+enum class Phase {
+  kCrypto, kStartupFailed, kWlan, kConnecting, kRetrying, kSyncing, kConnected
+};
+
 struct Config {
   std::string directory;  // Selected phone configuration directory for diagnostics.
   std::string host, folder, phone_cert, phone_key, peer_cert;
@@ -17,6 +21,6 @@ struct Config {
 // Missing or invalid settings fails closed, without falling back to a test key.
 absl::StatusOr<Config> LoadConfig();
 void Run(const Config& cfg, bep::FolderSource& folder, bep::StatusSink& sink,
-         const std::atomic<bool>& stop, std::atomic<int>& state);
+         const std::atomic<bool>& stop, std::atomic<Phase>& state);
 }
 #endif

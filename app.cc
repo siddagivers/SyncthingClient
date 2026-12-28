@@ -41,7 +41,8 @@ const std::u16string kShareRoot = u"C:\\SyncthingShare\\";
 
 constexpr int kMaxStatusLines = 160;
 
-std::atomic<int> g_connection_state{0};
+using direct::Phase;
+std::atomic<Phase> g_connection_state{Phase::kCrypto};
 
 // ---- Thread-safe status queue (worker -> UI) ----------------------------------
 
@@ -81,7 +82,7 @@ class StatusQueue {
 
 class QueueSink : public bep::StatusSink {
  public:
-  void OnIndexSent() override { g_connection_state.store(4); }
+  void OnIndexSent() override { g_connection_state.store(Phase::kConnected); }
   explicit QueueSink(StatusQueue* queue) : queue_(queue) {}
   void OnLine(std::string_view line) override { queue_->Push(std::string(line)); }
 
@@ -208,7 +209,7 @@ class SymbianFolderSource : public bep::FolderSource {
 
 // Shown in the window header so a screenshot alone proves which build is
 // installed on the phone. Keep in sync with [package] version in symbian.toml.
-constexpr char kBuildTag[] = "v0.5.4";
+constexpr char kBuildTag[] = "v0.5.5";
 // Process-lifetime configuration/state: workers can be completing a native RPC on Exit.
 direct::Config* g_direct=nullptr;
 std::string g_config_error;
@@ -335,19 +336,25 @@ void Draw(CWindowGc* absl_nonnull gc, CFont* absl_nonnull font, TSize size,
   }
   Text(gc, std::string("Folder: ") + (g_direct ? g_direct->folder : "(not configured)"), 16, y);
   y += id_step;
-  const int lstate = g_connection_state.load();
+  const auto phase = g_connection_state.load();
   std::string status;
   if (!g_config_error.empty()) {
     status = "CONFIG ERROR - see log";
   } else if (g_direct) {
-    status = lstate == 4 ? "Connected - index sent" :
-             lstate == 3 ? "TLS OK - preparing sync" :
-             lstate == 2 ? "Sync stopped - retrying" :
-             lstate == 1 ? "TCP/TLS connecting" : "Starting WLAN";
-    if (lstate == 1 || lstate == 3) {
-      // The UI can keep displaying elapsed time while the worker is in a
-      // synchronous native call, even before the handshake timer starts.
-      auto elapsed = absl::ToInt64Seconds(absl::Now() - last_progress);
+    // Keep the last stage visible if a native call stops making progress.
+    const auto elapsed = absl::ToInt64Seconds(absl::Now() - last_progress);
+    switch (phase) {
+      case Phase::kCrypto:
+        status = elapsed >= 15 ? "Crypto stalled" : "Starting crypto";
+        break;
+      case Phase::kStartupFailed: status = "Startup failed - see log"; break;
+      case Phase::kWlan: status = "Starting WLAN"; break;
+      case Phase::kConnecting: status = "TCP/TLS connecting"; break;
+      case Phase::kRetrying: status = "Sync stopped - retrying"; break;
+      case Phase::kSyncing: status = "TLS OK - preparing sync"; break;
+      case Phase::kConnected: status = "Connected - index sent"; break;
+    }
+    if (phase == Phase::kCrypto || phase == Phase::kConnecting || phase == Phase::kSyncing) {
       if (elapsed >= 1) status += " " + std::to_string(elapsed) + "s";
     }
   }

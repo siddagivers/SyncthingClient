@@ -1,12 +1,12 @@
 # Syncthing Client for Symbian Belle / Anna (ARMv6)
 
-**0.5.4 diagnostic build.** This native Symbian C++ client
+**0.5.5 N8 test build.** This native Symbian C++ client
 connects to a Syncthing peer over WLAN using TCP, TLS and BEP.
 
-## Upgrading from 0.5.1, 0.5.2 or 0.5.3
+## Upgrading from 0.5.1 through 0.5.4
 
-Exit the client and open the signed SIS in File Manager. The 0.5.4 release
-uses the same app UID and signing certificate as the 0.5.2 and 0.5.3 Belle releases.
+Exit the client and open the signed SIS in File Manager. The 0.5.5 release
+uses the same app UID and signing certificate as the 0.5.2 through 0.5.4 Belle releases.
 Leave your configuration where it is. Keep the hidden state file in
 `C:\SyncthingShare\`, separate from the configuration directory.
 You can reuse your existing phone ID and PC pairing.
@@ -56,22 +56,26 @@ pausing the folder causes a new handshake before more data is exchanged.
 
    `iap=0` asks the phone to choose a WLAN access point. If a valid numeric WLAN IAP ID is known, set it here for unattended reconnects. An IAP is not the Wi-Fi password, SSID or IP address. Start with a manually connected WLAN and an unlocked screen.
 5. Add the printed **Phone device ID** to Syncthing as a remote device. It is the phone that dials the server, so no TCP listener or discovery on the phone is needed. Share a small, otherwise empty **Send & Receive** folder with the same folder ID. Allow the server's TCP sync port (normally 22000) on the trusted LAN firewall. Do not open the management GUI port or disable the firewall.
-6. Launch the Nokia application, select WLAN, and watch the log. It should show `WLAN: connection active`, `TCP connected; local IP ...`, `TLS verified: ... bep/1.0`, `Peer ClusterConfig confirmed`, `Sent index`. The header changes to `Connected - index sent` only at this stage. This confirms negotiation, not completion of every file. Try copying one small text file to `C:\SyncthingShare\` and a different small text file into the desktop folder. Keep the phone's clock correct for certificate validation.
+6. Launch the Nokia application, select WLAN, and watch the log. It should show `TLS: crypto ready`, `WLAN: connection active`, `TCP connected; local IP ...`, `TLS verified: ... bep/1.0`, `Peer ClusterConfig confirmed`, `Sent index`. The header changes to `Connected - index sent` only at this stage. This confirms negotiation, not completion of every file. Try copying one small text file to `C:\SyncthingShare\` and a different small text file into the desktop folder. Keep the phone's clock correct for certificate validation.
 
 ### Diagnosing a stalled connection on the N8
 
-Version 0.5.4 prepares the phone's TLS identity before opening the TCP
-socket. In 0.5.3 the last visible line could stay at `TCP connected` while
-the phone was still preparing the connection. The number of seconds in the
-status line counts time since the last log update while connecting.
+The 0.5.4 client could stall at `TLS: init crypto`. Version 0.5.5 removes the
+application's `random.dll` override. It checks the Symbian SDK's secure
+random provider and initializes PSA once on the network worker before WLAN
+selection. TLS and private key parsing use the same PSA random generator
+across connections. Certificate pinning and TLS 1.3 remain mandatory.
 
-1. Keep the phone awake and the application open. If a step lasts 60 seconds,
-   record the last line and the elapsed time. The 40-second handshake deadline
-   starts at `TLS: start handshake`. It applies to network I/O and cannot
-   interrupt a blocked native call.
-2. `TLS: init crypto`, `TLS: seed secure RNG`, `TLS: phone certificate` and
-   `TLS: phone key` are local preparation steps. The PC may still show the N8
-   as disconnected here. `TCP: socket options` follows a successful TCP connection.
+1. Launch the app and watch for `TLS: check phone RNG`, `TLS: phone RNG OK`,
+   `TLS: init PSA` and `TLS: crypto ready`. A fast startup may scroll these
+   lines off the screen. A WLAN prompt means these checks already passed.
+   If a check fails, the client displays the error code and stays offline.
+   Some ROMs may lack a secure random provider recognized by this SDK.
+2. Keep the phone awake. After 15 seconds without progress during crypto
+   startup, the header shows `Crypto stalled`. Record the last line and
+   elapsed time. The indicator cannot interrupt a blocked native call.
+   After WLAN connects, the phone loads its certificate and key. The
+   40-second network timeout begins at `TLS: start handshake`.
 3. `TLS: first send OK` means the phone submitted TLS data to the socket.
    `TLS: PC replied` means the phone received data. Peer authentication still
    has to complete. Look for `TLS verified` and then `Peer ClusterConfig confirmed`.
@@ -93,7 +97,7 @@ certificate named `cert.pem` from the active Syncthing configuration directory.
 
 - WLAN Start error: access point selection, association, password, WLAN availability. The native `RConnection` owns an explicit WLAN connection and is kept open between TCP retries; it is not dependent on Open C/UDP discovery.
 - TCP connect error before TLS: server IP/port, WLAN routing/AP isolation, firewall or listener. A bind error `-14` for the *old inbound listener* is irrelevant in direct mode.
-- TLS error: wrong PC Device ID or legacy `peer.crt`, wrong/mismatched phone cert/key, unsupported certificate algorithm, incorrect device time, missing secure native RNG or rejected remote device. Check the server logs and compare Device IDs. The secure RNG uses `TRandom::SecureRandomL`; the SDK cannot catch native leaves, so an RNG failure may terminate the test process instead of silently using weak entropy.
+- TLS error: wrong PC Device ID or legacy `peer.crt`, wrong/mismatched phone cert/key, unsupported certificate algorithm, incorrect device time, missing secure native RNG or rejected remote device. Check the server logs and compare Device IDs.
 - BEP folder error: confirm exact folder ID and both device IDs in sharing configuration. The client sends a primary ClusterConfig and now waits for the matching peer primary ClusterConfig before its index.
 - Screen off: connection ownership and reconnect run on a worker; this build does **not** disable Symbian WLAN power-saving globally or guarantee connectivity during suspend. Test awake first, then screen off and wake. For repeatable diagnosis note which last log line and error number appear.
 
@@ -102,7 +106,7 @@ certificate named `cert.pem` from the active Syncthing configuration directory.
 - This implementation supports file upload and download, SHA-256 checks per received block, temporary-file staging, cached version metadata, periodic rescan, and non-conflicting file updates. An existing locally altered file is not intentionally overwritten; concurrent versions are logged for manual resolution. No explicit deletion/tombstone propagation, no symlink support, and no automatic conflict resolution. Use a disposable test folder, not a production folder. The Symbian FAT filesystem is case-insensitive; files >2 GiB and very large index/block messages are unsupported. Hidden files/dirs are skipped. The share path remains `C:\SyncthingShare\`.
 - The client uses pinned device certificates and mutual TLS (TLS 1.3, ALPN `bep/1.0`) in **outbound** direct mode. It will not accept an invalid/missing configuration and silently fall back to the shared embedded test identity. The embedded test fixture is used only by the historical host harness.
 - Certificate/private key live in a user-readable directory on the test device. Protect the phone and its backup; production deployment should use the application's private data cage.
-- Native WLAN, native random DLL, TLS and storage APIs must still be verified on a real N8. This release is not a full Syncthing daemon replacement.
+- The SDK secure random provider and complete sync path still need testing on a physical N8. This release is not a full Syncthing daemon replacement.
 
 ## On-phone acceptance test
 
@@ -136,9 +140,9 @@ On the original Linux development host with Python 3.11+, g++, the
 python3 vendor/host-tools/build_belle.py --sdk /ai/docker-migration/runtime/apps/opencode/build-tools/symbian/sdk
 ```
 
-The helper checks the SDK, runs all three native host suites, builds the ARMv6
+The helper checks the SDK, runs all four native host suites, builds the ARMv6
 executable, packages it and signs the result in
-`.symbian/package/SyncthingClient_v0.5.4_Belle_signed.sis`. If you already
+`.symbian/package/SyncthingClient_v0.5.5_Belle_signed.sis`. If you already
 selected another SDK in `sdk-location.json`, omit `--sdk`. It never generates
 or replaces phone keys. The equivalent manual steps follow.
 
@@ -156,7 +160,7 @@ symbian signing sign --identity dev-local --destination .symbian/package/syncthi
 
 The `dev-local` signing identity is machine-specific. For fresh development signing, create one with `symbian signing create --identity dev-local --common-name 'Syncthing development'`.
 
-Run the host configuration, codec and session tests with the SDK installed.
+Run the host crypto startup, configuration, codec and session tests with the SDK installed.
 
 ```sh
 SDK=/ai/docker-migration/runtime/apps/opencode/build-tools/symbian/sdk
