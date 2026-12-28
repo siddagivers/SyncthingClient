@@ -1,14 +1,53 @@
 # Syncthing Client for Symbian Belle / Anna (ARMv6)
 
-**0.5.6 N8 test build.** This native Symbian C++ client
+**0.5.7 N8 test build.** This native Symbian C++ client
 connects to a Syncthing peer over WLAN using TCP, TLS and BEP.
 
-## Upgrading from 0.5.1 through 0.5.5
+## Pair directly on the phone
+
+A fresh installation can complete setup without Python, OpenSSL, a PC setup
+script or a USB configuration transfer. Both devices still have to approve
+the relationship and share the same folder. A PC is optional when another
+supported Syncthing device on the LAN accepts incoming TCP connections.
+
+1. Install **Syncthing.sis** with E: writable. The installer requests
+   network access and **UserEnvironment** for the QR camera. Set the phone
+   clock correctly and connect both devices to the same trusted WLAN.
+2. Open the N8 app. On a fresh setup it creates an ECDSA P-256 key and
+   self-signed certificate using the SDK's secure random provider. The
+   Device ID appears as text and a QR code. Only the public Device ID is
+   in the QR code. Closing during setup and returning reuses the saved ID.
+3. On the other device choose **Add Remote Device**. Scan the phone's QR
+   if supported, or enter its eight groups of text. Share a small **Send
+   & Receive** folder with the N8 and note its exact folder ID.
+4. On the N8 tap **Pair device → Scan QR**. Point the camera at the
+   other device's Syncthing **Actions → Show ID** code. You can also type
+   its ID, with hyphens added automatically. The app closes the camera
+   when you leave the scan screen. Camera frames remain in memory only.
+5. Check all eight groups against the other device. Tap **Next** and enter
+   its LAN IPv4 address. Leave port **22000** unless you changed the TCP
+   sync port. The QR does not include these settings. Tap **Next** and
+   enter the exact folder ID, which can differ from its label and path.
+6. Review the ID and local path. Existing local files may be sent to that
+   device. Tap **Save & exit** and reopen the app to sync. Tap your ID
+   and choose **Edit setup** to change an on-phone pairing. Saving a
+   different peer replaces that one connection. It keeps the phone's ID.
+
+The app stores generated identities and pairing details under
+`C:\private\e6c777be\`. Uninstalling may remove the identity, so update
+in place. Existing file-based configurations take priority and stay
+unchanged. If an old key or certificate is present without its settings,
+restore the missing file before starting. Never share private keys.
+
+## Upgrading from 0.5.6
 
 Exit the client. Make sure the N8 can write to `E:` (disconnect USB mass
-storage mode), then open the signed SIS in File Manager. The 0.5.6 release
-uses the same app UID and signing certificate as the 0.5.2 through 0.5.5
-Belle releases. Keep your configuration, phone ID and PC pairing.
+storage mode), then open the signed SIS in File Manager. The 0.5.7 release
+uses the same app UID and signing certificate as the 0.5.6 Belle release.
+Keep your configuration and pairing. Tap the Device ID on the main screen
+to show its QR code. On an existing file-based setup, **Check peer** scans
+the other device's code and reports whether it matches. This never changes
+the stored peer. **Settings** still controls the local folder.
 
 The 0.5.5 client could disconnect immediately after `Peer ClusterConfig
 confirmed` with native error `-12` when the sync folder was missing.
@@ -57,7 +96,7 @@ block request times out even if the PC keeps sending pings. A replacement
 index entry cancels any in-flight copy of that path. Changing sharing or
 pausing the folder causes a new handshake before more data is exchanged.
 
-## First installation on Nokia N8
+## Optional legacy setup using a PC
 
 1. Ensure E: is writable and install the signed development SIS. If Symbian rejects upgrading because the signer differs from the old test package, exit and uninstall only the old application; back up shared data first. Do not remove `C:\SyncthingShare` or an existing phone identity.
 2. On the PC, open Syncthing → Actions → Show ID and copy the full Device ID. Identify the LAN IPv4 address and TCP sync port. The web interface uses a separate port. This SDK supports ECDSA/RSA certificates. Ed25519 certificates still require a different TLS implementation.
@@ -135,8 +174,8 @@ certificate named `cert.pem` from the active Syncthing configuration directory.
 
 - This implementation supports file upload and download, SHA-256 checks per received block, temporary-file staging, cached version metadata, periodic rescan, and non-conflicting file updates. An existing locally altered file is not intentionally overwritten; concurrent versions are logged for manual resolution. No explicit deletion/tombstone propagation, no symlink support, and no automatic conflict resolution. Use a disposable test folder, not a production folder. The Symbian FAT filesystem is case-insensitive; files >2 GiB and very large index/block messages are unsupported. Hidden files/dirs are skipped.
 - The client uses pinned device certificates and mutual TLS (TLS 1.3, ALPN `bep/1.0`) in **outbound** direct mode. It will not accept an invalid/missing configuration and silently fall back to the shared embedded test identity. The embedded test fixture is used only by the historical host harness.
-- Certificate/private key live in a user-readable directory on the test device. Protect the phone and its backup; production deployment should use the application's private data cage.
-- Version 0.5.5 reached TLS verification and folder confirmation on an N8. Installation, folder selection and file transfer in 0.5.6 still need confirmation on the phone. This release is not a full Syncthing daemon replacement.
+- Legacy certificates and keys remain in their original user-readable directory. Protect these files and backups.
+- Version 0.5.6 was reported working on a physical N8. Confirm the new 0.5.7 installation, key generation, camera and transfer on a real phone before relying on them.
 
 ## On-phone acceptance test
 
@@ -163,16 +202,16 @@ line is not a completion indicator. Sync stops when the app exits.
 
 ## Build and verification
 
-On the original Linux development host with Python 3.11+, g++, the
+On the original Linux development host with Python 3.11+, gcc, g++, the
 `symbian` CLI and the existing signing identity, run from this checkout:
 
 ```sh
 python3 vendor/host-tools/build_belle.py --sdk /ai/docker-migration/runtime/apps/opencode/build-tools/symbian/sdk
 ```
 
-The helper checks the SDK, runs all five native host suites, builds the ARMv6
+The helper checks the SDK, runs six native host suites, builds the ARMv6
 executable, packages it and signs the result in
-`.symbian/package/SyncthingClient_v0.5.6_Belle_signed.sis`. If you already
+`.symbian/package/SyncthingClient_v0.5.7_Belle_signed.sis`. If you already
 selected another SDK in `sdk-location.json`, omit `--sdk`. It never generates
 or replaces phone keys. The equivalent manual steps follow.
 
@@ -185,18 +224,28 @@ SDK 0.3.0 with EKA2 ARM EABI streams, storage, timer and Mbed TLS libraries. Set
 ```sh
 symbian app build --project .
 symbian package --project . --artifact .symbian/build/syncthing_client.exe
-python3 vendor/host-tools/package_share.py .symbian/package/syncthing_client.sis .symbian/package/SyncthingClient_v0.5.6_Belle_signed.sis --identity dev-local
+python3 vendor/host-tools/package_share.py .symbian/package/syncthing_client.sis .symbian/package/SyncthingClient_v0.5.7_Belle_signed.sis --identity dev-local
 ```
 
 Use Python with the SDK's `symbian` module installed and OpenSSL on PATH.
 SDK 0.3.0 restricts its package inspector to application resources. The
 packaging helper checks the four-file unsigned package, compares its
 signing output against the SDK before adding the marker, and verifies the
-five-file SIS checksums, payloads, certificate and signature.
+five-file SIS checksums, payloads, certificate and signature. SDK 0.3.0
+only emits NetworkServices. The helper also declares the standard
+user-grantable camera permission in both application and SIS metadata
+before signing. Use the resulting signed package for camera tests. During
+the CMake build, `trim_debug_names.py` clears oversized, non-exported
+libc++ debug names for the SDK's 512-byte exception descriptor reader.
+
+[Third-party QR library sources and licenses](vendor/qr-sources.md)
 
 The `dev-local` signing identity is machine-specific. For fresh development signing, create one with `symbian signing create --identity dev-local --common-name 'Syncthing development'`.
 
-Run the host storage and settings, crypto startup, configuration, codec and session tests with the SDK installed.
+Run the host storage and settings, crypto startup, configuration, codec,
+session and pairing tests with the SDK installed. To include a seventh
+test for identity generation, set `MBEDTLS_BUILD` to a host build of the
+SDK's Mbed TLS port with `SYMBIAN_MBEDTLS_HOST` and TLS 1.3 enabled.
 
 ```sh
 SDK=/ai/docker-migration/runtime/apps/opencode/build-tools/symbian/sdk

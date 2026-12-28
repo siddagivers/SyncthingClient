@@ -3,7 +3,8 @@
 
 The SDK's SIS writer accepts only application resources. Use its inspected,
 uncompressed, unsigned four-file package as the input. Preserve the executable,
-registration resources, UID and capabilities. Only the marker is installer-owned
+registration resources and UID. Add the user-grantable camera permission
+to both executable and SIS before signing. Only the marker is installer-owned
 in the share. All other data belongs to the user.
 """
 import argparse
@@ -13,6 +14,7 @@ from pathlib import Path
 import struct
 import subprocess
 import tempfile
+import zlib
 
 from symbian.native import require_native
 from symbian.packaging import inspect_package
@@ -123,9 +125,45 @@ def openssl(*args, data=b""):
                           timeout=30, check=True).stdout
 
 
+# SDK 0.3.0 can only emit NetworkServices. Declare the additional
+# user-grantable camera permission at packaging time for this app. The SIS
+# installer displays the request and enforces the certificate's permissions.
+NETWORK = 1 << 13
+CAMERA = 1 << 19  # ECapabilityUserEnvironment, e32capability.h
+APP_CAPS = NETWORK | CAMERA
+
+
+def header_crc(exe):
+    # E32ImageHeaderV for the SDK's uncompressed ARM application.
+    header = bytearray(exe[:156])
+    struct.pack_into("<I", header, 20, 0xc90fdaa2)
+    return zlib.crc32(header, 0xffffffff) ^ 0xffffffff
+
+
+def camera_files(description, payload):
+    exe = contents(unpack(payload, FILE_DATA))
+    check(exe[16:20] == b"EPOC" and exe[8:12] == u32(0xe6c777be) and
+          exe[128:132] == exe[8:12] and exe[100:104] == u32(156) and
+          exe[136:144] == struct.pack("<Q", NETWORK) and
+          exe[20:24] == u32(header_crc(exe)), "Unexpected E32 header")
+    app = bytearray(exe)
+    struct.pack_into("<Q", app, 136, APP_CAPS)
+    struct.pack_into("<I", app, 20, header_crc(app))
+
+    def attrs(flags, binary):
+        return field(41, u32(flags)) + field(
+            HASH, u32(1) + field(BLOB, hashlib.sha1(binary).digest()))
+
+    old = attrs(NETWORK, exe)
+    check(description.count(old) == 1, "Mismatched executable permissions or payload")
+    return (description.replace(old, attrs(APP_CAPS, app)),
+            field(FILE_DATA, compressed(bytes(app))))
+
+
 def sign(unsigned, cert, key, with_marker):
     control, rest, descriptions, payloads = parts(unsigned, False)
     if with_marker:
+        descriptions[0], payloads[0] = camera_files(descriptions[0], payloads[0])
         descriptions.append(marker_description(len(payloads)))
         payloads.append(field(FILE_DATA, compressed(MARKER)))
     install = field(INSTALL, array(FILE_DESC, descriptions) + rest)
@@ -147,6 +185,7 @@ def verify(unsigned, signed, cert):
     ctrl, rest, meta, files = parts(signed, True)
     check(signed[:16] == unsigned[:16] and ctrl[:5] == original[:5] and
           ctrl[-1] == original[-1] and rest == oldrest, "Changed package metadata")
+    oldmeta[0], oldfiles[0] = camera_files(oldmeta[0], oldfiles[0])
     check(meta == oldmeta + [marker_description(len(oldfiles))] and
           files == oldfiles + [field(FILE_DATA, compressed(MARKER))],
           "Unexpected package file changes")
@@ -183,6 +222,7 @@ def main():
     with args.destination.open("xb") as f:
         f.write(signed)
     print("Signed and verified", args.destination, hashlib.sha256(signed).hexdigest())
+    print("Requested permissions: NetworkServices and UserEnvironment (QR camera)")
     print("Installer marker", TARGET)
 
 

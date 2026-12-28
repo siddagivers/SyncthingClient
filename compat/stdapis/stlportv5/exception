@@ -1,0 +1,2 @@
+// The modern Symbian C++ runtime provides libc++ instead of STLport.
+#include <exception>

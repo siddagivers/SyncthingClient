@@ -25,6 +25,10 @@
 
 #include <e32base.h>
 #include <f32file.h>
+#include <fbs.h>
+#include <memory>
+#include "pairing.h"
+#include "camera_scan.h"
 
 #include "direct_client.h"
 #include "share_storage.h"
@@ -228,13 +232,15 @@ class SymbianFolderSource : public bep::FolderSource {
 
 // Shown in the window header so a screenshot alone proves which build is
 // installed on the phone. Keep in sync with [package] version in symbian.toml.
-constexpr char kBuildTag[] = "v0.5.6";
+constexpr char kBuildTag[] = "v0.5.7";
 // Process-lifetime configuration/state: workers can be completing a native RPC on Exit.
 direct::Config* g_direct=nullptr;
+bool first_run = false;
 std::string g_config_error;
 std::atomic<bool> g_stop{false};
 
 std::string ConfigDir() {
+  if (first_run) return direct::kPrivateDir;
   return g_direct ? g_direct->directory : R"(C:\Data\SyncthingConfig\)";
 }
 
@@ -296,6 +302,152 @@ void WrapText(CFont* absl_nonnull font, std::string_view text, int max_width,
     while (start < text.size() && text[start] == ' ') ++start;
   }
   if (out.empty()) out.emplace_back();
+}
+
+using PairPage = direct::Pairing::Page;
+using PairAction = direct::Pairing::Action;
+
+void DrawPairing(CWindowGc* absl_nonnull gc, CFont* absl_nonnull font, TSize size,
+                 const direct::Pairing& pair, direct::ScanJob* scan) {
+  const int w = size.iWidth, h = size.iHeight;
+  const bool wide = w > h;
+  const int step = h >= 480 ? 26 : 18;
+  const int foot = h - (h >= 480 ? 62 : 38);
+  constexpr TUint32 white = 0xffffff, accent = 0x8ad9ed;
+  auto box = [&](int x, int y, int r, int b, TUint32 color) {
+    gc->SetPenStyle(CGraphicsContext::ENullPen);
+    gc->SetBrushStyle(CGraphicsContext::ESolidBrush);
+    gc->SetBrushColor(TRgb(color));
+    gc->DrawRect(TRect(x,y,r,b));
+  };
+  auto label = [&](std::string_view s, int x, int y, TUint32 color = 0xffffff) {
+    gc->SetPenStyle(CGraphicsContext::ESolidPen);
+    gc->SetPenColor(TRgb(color));
+    Text(gc,s,std::max(3,x-TextWidthPx(font,s)/2),y);
+  };
+  auto paragraph = [&](std::string_view s, int& y, TUint32 color = 0xffffff) {
+    std::vector<std::string> lines;
+    WrapText(font, s, w-24, lines);
+    for (auto& line : lines) {
+      if (y >= foot-3) break;
+      label(line, w/2, y, color);
+      y += step;
+    }
+  };
+  auto device = [&](const std::string& id, int x, int start, int spacing) {
+    for (size_t i = 0; i < id.size(); i+=16)
+      label(id.substr(i,16), x, start+static_cast<int>(i/16)*spacing);
+  };
+  box(0,0,w,h,0x1c2430);
+  gc->UseFont(font);
+  int y = step+6;
+  int error_y = foot-step/2;
+  switch (pair.page) {
+    case PairPage::Creating:
+      label("Creating your Device ID", w/2, h/3, accent);
+      label("Keep this app open",w/2,h/3+2*step);
+      break;
+    case PairPage::Error:
+      label("Setup stopped",w/2,y,accent);
+      y += step*2;
+      paragraph(pair.error,y);
+      break;
+    case PairPage::Identity: {
+      int x = wide ? w*3/4 : w/2;
+      label("My Device ID",x,wide ? h/5 : y,accent);
+      const int modules = pair.qr.Size();
+      const int side = wide ? std::min(w/2-12,foot-16) : std::min(w-16,foot-8*step);
+      if (modules && side >= modules+8) {
+        const int pitch = side/(modules+8);
+        const int pixels = (modules+8)*pitch;
+        const int left = (wide ? w/4 : w/2)-pixels/2;
+        const int top = wide ? (foot-pixels)/2 : y+10;
+        box(left,top,left+pixels,top+pixels,white);
+        for (int j=0; j<modules; ++j) {
+          for (int i=0; i<modules; ++i) {
+            if (!pair.qr.Black(i,j)) continue;
+            const int a = left+(i+4)*pitch, b = top+(j+4)*pitch;
+            box(a,b,a+pitch,b+pitch,0);
+          }
+        }
+        y = top+pixels+step+6;
+      }
+      device(pair.local,x,wide ? h/5+2*step : y,step);
+      if (wide) error_y = foot-step;
+      if (pair.error.empty()) label(pair.editable ? "One paired device" : pair.configured ? "Scan to check peer ID" :
+                                    "Add this ID on the peer",x,error_y,accent);
+      break;
+    }
+    case PairPage::Camera: {
+      label(pair.configured && !pair.editable ? "Check paired device" : "Scan peer Device ID",w/2,y,accent);
+      y += step;
+      label("Show ID on the other device",w/2,y);
+      if (!scan) break;
+      std::lock_guard<std::mutex> guard(scan->lock);
+      const int width = scan->width, height = scan->height;
+      if (scan->preview.empty()) {
+        label("Opening camera...",w/2,h/2);
+        break;
+      }
+      CFbsBitmap preview;
+      if (preview.Create(TSize(width,height),EGray256) == KErrNone) {
+        TBuf8<804> row;
+        for (int i=0; i<height; ++i) {
+          row.Copy(TPtrC8(scan->preview.data()+i*width,width));
+          while (row.Length()%4) row.Append(0);
+          preview.SetScanLine(row,i);
+        }
+        int dw = std::min(w-12, width*(foot-y-step-16)/height);
+        int dh = dw*height/width;
+        int top = y+8+(foot-y-step-16-dh)/2;
+        gc->DrawBitmap(TRect((w-dw)/2,top,(w+dw)/2,top+dh), &preview);
+      }
+      label("Center the QR code",w/2,error_y,accent);
+      break;
+    }
+    case PairPage::Peer:
+      label("1/3   Other Device ID",w/2,step+1,accent);
+      device(pair.fields.peer,w/2,h*14/100,h*5/100);
+      error_y = h*37/100;
+      if (pair.error.empty()) label("Scan QR or type 8 groups",w/2,error_y,accent);
+      break;
+    case PairPage::Address:
+      label("2/3   Peer LAN address",w/2,step+1,accent);
+      label(pair.fields.host + ":" + pair.fields.port,w/2,h*32/100);
+      error_y = h*39/100;
+      break;
+    case PairPage::Folder: {
+      label("3/3   Shared folder ID",w/2,step+1,accent);
+      std::string shown = pair.fields.folder;
+      while (!shown.empty() && TextWidthPx(font,shown)>w-32) shown.erase(0,1);
+      label(shown,w/2,h/5);
+      error_y = h*35/100;
+      if (pair.error.empty()) label("Use the exact folder ID",w/2,error_y,accent);
+      break;
+    }
+    case PairPage::Review: {
+      label("Confirm the other device",w/2,y,accent);
+      y += step+4;
+      device(pair.fields.peer,w/2,y,step);
+      y += step*4+6;
+      paragraph(pair.fields.host+":"+pair.fields.port, y, accent);
+      paragraph("Folder ID " + pair.fields.folder, y);
+      paragraph("Local " + g_share_path, y);
+      if (pair.error.empty()) {
+        y += step/2;
+        paragraph("Check all eight ID groups. On reopening, files here can be sent to this peer.", y, accent);
+      }
+      break;
+    }
+    default: break;
+  }
+  if (!pair.error.empty() && pair.page != PairPage::Error)
+    label(pair.error,wide && pair.page==PairPage::Identity ? w*3/4 : w/2,error_y,0xffbe81);
+  pair.Buttons(w,h,[&](int l,int t,int r,int b,std::string_view s,bool active){
+    box(l+1,t+1,r-1,b-1,active ? 0x026b76 : 0x36465b);
+    label(s,(l+r)/2,(t+b)/2+step/3);
+  });
+  gc->DiscardFont();
 }
 
 void DrawSettings(CWindowGc* absl_nonnull gc, CFont* absl_nonnull font,
@@ -407,7 +559,7 @@ void Draw(CWindowGc* absl_nonnull gc, CFont* absl_nonnull font, TSize size,
 
   Text(gc, std::string("Syncthing Client  ") + kBuildTag, 16,
        compact ? 14 : 24);
-  Text(gc, "Device ID (add to Syncthing):", 16, compact ? 34 : 54);
+  Text(gc, "Device ID (tap for QR)", 16, compact ? 34 : 54);
   int y = compact ? 52 : 82;
   for (const std::string& id_line : id_lines) {
     Text(gc, id_line, 16, y);
@@ -496,9 +648,27 @@ TInt RunWindow(RWsSession* absl_nonnull session,
   std::string device_id = g_config_error.empty()?bep::DeviceIdString(digest):"Not configured";
   std::vector<std::string> lines;
   direct::FolderEditor editor;
+  direct::Pairing pair;
+  struct Job {
+    std::string id, error;
+    std::atomic<bool> done{false};
+  };
+  auto setup = std::make_shared<Job>();
+  std::shared_ptr<direct::ScanJob> scan;
+  std::unique_ptr<symbian::concurrency::WorkerExecutor> camera;
+  bool fbs = false;
   // The worker can still be completing a native RPC on exit.
   auto* worker = new symbian::concurrency::WorkerExecutor();
-  if (!g_config_error.empty()) {
+  if (first_run) {
+    pair.page = PairPage::Creating;
+    (void)worker->PostFiber([queue, setup]() {
+      QueueSink sink(queue);
+      auto result = direct::PreparePhone(sink);
+      if (result.ok()) setup->id = *result;
+      else setup->error = std::string(result.status().message());
+      setup->done = true;
+    }, 256 * 1024);
+  } else if (!g_config_error.empty()) {
     queue->Push(g_config_error);
   } else if (!g_share_error.empty()) {
     queue->Push(g_share_error);
@@ -539,7 +709,7 @@ TInt RunWindow(RWsSession* absl_nonnull session,
     due = 0;
   };
   auto schedule_poll = [&] {
-    auto task = executor.ScheduleAfter(absl::Milliseconds(1000));
+    auto task = executor.ScheduleAfter(absl::Milliseconds(scan ? 150 : 1000));
     task.OnReady([&, scheduled_generation = generation](const auto& completion) {
       if (completion.ok()) {
         const absl::Status queued = executor.DispatchToEvent([&,
@@ -560,6 +730,30 @@ TInt RunWindow(RWsSession* absl_nonnull session,
 
   bool running = true;
   bool focused = true;
+  auto apply = [&](PairAction action) {
+    if (scan && pair.page != PairPage::Camera) {
+      scan->cancel = true;
+      scan.reset();
+    }
+    if (action == PairAction::Exit) running = false;
+    if (action == PairAction::Save) {
+      auto saved = direct::SavePairing(pair.fields, pair.local, pair.editable);
+      if (saved.ok()) running = false;
+      else pair.error = std::string(saved.message());
+    }
+    if (action == PairAction::Scan) {
+      if (!fbs) fbs = RFbsSession::Connect() == KErrNone;
+      if (!fbs) {
+        pair.Scanned({}, KErrNotReady);
+        return;
+      }
+      if (!camera) camera = std::make_unique<symbian::concurrency::WorkerExecutor>();
+      scan = std::make_shared<direct::ScanJob>();
+      (void)camera->PostFiber([job=scan]() { direct::ScanDevice(*job); }, 256 * 1024);
+      cancel_tasks();
+      schedule_poll();
+    }
+  };
   auto last_progress = absl::Now();
   group.SetOrdinalPosition(0);
   window.SetExtent(TPoint(0, 0), size);
@@ -581,6 +775,19 @@ TInt RunWindow(RWsSession* absl_nonnull session,
     }
     const int polls = std::exchange(due, 0);
     for (int i = 0; i < polls; ++i) {
+      if (pair.page == PairPage::Creating && setup->done.load()) {
+        if (setup->id.empty()) {
+          pair.page = PairPage::Error;
+          pair.error = setup->error;
+        } else {
+          device_id = setup->id;
+          pair.Show(device_id);
+        }
+      }
+      if (scan && scan->done.load()) {
+        pair.Scanned(scan->device, scan->error);
+        scan.reset();
+      }
       std::vector<std::string> fresh = queue->Drain();
       if (!fresh.empty()) {
         last_progress = absl::Now();
@@ -611,6 +818,7 @@ TInt RunWindow(RWsSession* absl_nonnull session,
       switch (event.Type()) {
         case EEventFocusLost:
           focused = false;
+          if (scan) apply(pair.Back());
           window.Invalidate();
           break;
         case EEventFocusGained:
@@ -621,6 +829,13 @@ TInt RunWindow(RWsSession* absl_nonnull session,
           running = false;
           break;
         case EEventKey:
+          if (pair.page != PairPage::Closed) {
+            if (event.Key()->iCode == EKeyEscape || event.Key()->iCode == EKeyDevice1) {
+              apply(pair.Back());
+              window.Invalidate();
+            }
+            break;
+          }
           if (editor.page != direct::FolderEditor::Page::kClosed) {
             if (event.Key()->iCode == EKeyEscape || event.Key()->iCode == EKeyDevice1) {
               editor.Back();
@@ -646,12 +861,22 @@ TInt RunWindow(RWsSession* absl_nonnull session,
           if (focused && event.Handle() == 2 &&
               event.Pointer()->iType == TPointerEvent::EButton1Down) {
             const TPoint position = event.Pointer()->iPosition;
-            if (editor.page != direct::FolderEditor::Page::kClosed) {
+            if (pair.page != PairPage::Closed) {
+              apply(pair.Tap(position.iX,position.iY,size.iWidth,size.iHeight));
+              window.Invalidate();
+            } else if (editor.page != direct::FolderEditor::Page::kClosed) {
               if (editor.Tap(position.iX, position.iY, size.iWidth, size.iHeight)) {
                 auto saved = SymbianFolderSource::SavePath(ConfigDir(), editor.path);
                 if (saved.ok()) running = false;
                 else editor.error = "Save failed: " + std::string(saved.message());
               }
+              window.Invalidate();
+            } else if (g_direct && position.iY < (size.iHeight >= 480 ? 174 : 124)) {
+              auto peer = bep::DeviceIdString(
+                  reinterpret_cast<const std::uint8_t*>(g_direct->peer_id.data()));
+              direct::PairSettings saved{g_direct->host, std::to_string(g_direct->port),
+                                          g_direct->folder, peer};
+              pair.Show(device_id, peer, g_direct->directory == direct::kPrivateDir ? &saved : nullptr);
               window.Invalidate();
             } else if (position.iY >= size.iHeight - FooterHeight(size)) {
               if (position.iX >= 2*size.iWidth / 3) {
@@ -685,7 +910,9 @@ TInt RunWindow(RWsSession* absl_nonnull session,
       if (redraw.Handle() == 2) {
         window.BeginRedraw(redraw.Rect());
         gc->Activate(window);
-        if (editor.page == direct::FolderEditor::Page::kClosed)
+        if (pair.page != PairPage::Closed)
+          DrawPairing(gc, font, size, pair, scan.get());
+        else if (editor.page == direct::FolderEditor::Page::kClosed)
           Draw(gc, font, size, lines, device_id, last_progress);
         else
           DrawSettings(gc, font, size, editor);
@@ -710,6 +937,9 @@ TInt RunWindow(RWsSession* absl_nonnull session,
   cancel_tasks();
   executor.Close();
   g_stop.store(true);
+  if (scan) scan->cancel = true;
+  if (camera) camera->Close();
+  if (fbs) RFbsSession::Disconnect();
   worker->Close();  // no blocking join; process exit closes native requests
   window.Close();
   group.Close();
@@ -722,11 +952,11 @@ TInt RunWindow(RWsSession* absl_nonnull session,
 
 int main() {
   static std::uint8_t digest[32];
-  auto config=direct::LoadConfig();
+  auto config=direct::LoadConfig(&first_run);
   if (config.ok()) {
     g_direct=new direct::Config(std::move(*config));
     std::memcpy(digest,g_direct->local_id.data(),32);
-  } else {
+  } else if (!first_run) {
     g_config_error = "Configuration: " + std::string(config.status().message());
   }
 

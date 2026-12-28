@@ -3,7 +3,8 @@ name = "syncthing_client"
 kind = "e32-import"
 cmake_preset = "symbian-pic"
 uid3 = 0xe6c777be
-# Outbound WLAN and TCP.
+# SDK 0.3.0 builds the network executable. package_share.py declares
+# UserEnvironment for user-initiated camera scanning before signing.
 capabilities = ["NetworkServices"]
 
 [package]
@@ -11,7 +12,7 @@ uid = 0xe6c777be
 name = "syncthing_client"
 vendor = "Local development"
 executable_name = "syncthing_client.exe"
-version = [0, 5, 6]
+version = [0, 5, 7]
 
 [application]
 caption = "syncthing_client"

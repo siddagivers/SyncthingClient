@@ -7,6 +7,7 @@
 #include <array>
 #include <chrono>
 #include <e32base.h>
+#include <f32file.h>
 #include <es_sock.h>
 #include <in_sock.h>
 #include <native/commdbconnpref.h>
@@ -23,6 +24,7 @@
 #include "config_files.h"
 #include "share_storage.h"
 #include "crypto_startup.h"
+#include "phone_identity.h"
 #include "proto/sha256.h"
 #include "proto/deviceid.h"
 
@@ -83,32 +85,6 @@ absl::StatusOr<std::string> ParseCert(const std::string& pem) {
   std::uint8_t digest[32];bep::Sha256Bytes(der.data(),len,digest);return std::string(reinterpret_cast<const char*>(digest),32);
 }
 
-bool ParseNumber(const std::string& s, unsigned max, unsigned* result) {
-  if (s.empty()) return false;
-  unsigned n = 0;
-  for (char c : s) {
-    if (c < '0' || c > '9' || n > (max - static_cast<unsigned>(c-'0'))/10) return false;
-    n = n*10 + c-'0';
-  }
-  *result = n;
-  return true;
-}
-bool ParseIp(const std::string& ip, TUint32* result) {
-  TUint32 value=0;
-  size_t start=0;
-  for (int i=0;i<4;++i) {
-    size_t end=ip.find('.', start);
-    if ((i==3)!=(end==std::string::npos)) return false;
-    unsigned n=0;
-    if (!ParseNumber(ip.substr(start,end==std::string::npos?end:end-start),255,&n)) return false;
-    value=(value<<8)|n;
-    if (i<3) start=end+1;
-  }
-  if (value==0 || (value>>24)==127 || (value>>24)>=224) return false;
-  *result=value;
-  return true;
-}
-
 void Delay(const std::atomic<bool>& stop, int seconds) {
   for (int i=0; i<seconds*4 && !stop.load(); ++i) User::After(250000);
 }
@@ -150,7 +126,7 @@ class Socket {
     TInt e=timer_.CreateLocal(); if(e!=KErrNone) return e;
     e=socket_.Open(wlan.server, KAfInet, KSockStream, KProtocolInetTcp,wlan.connection);
     if(e!=KErrNone) return e;
-    TUint32 address=0;
+    std::uint32_t address=0;
     if(!ParseIp(cfg.host,&address)) return KErrArgument;
     TInetAddr dest(address,cfg.port);
     TRequestStatus req;
@@ -378,14 +354,102 @@ absl::StatusOr<std::string> LoadSharePath(std::string_view config_dir) {
   return std::string(kDefaultShare);
 }
 
-absl::StatusOr<Config> LoadConfig(){
+namespace {
+std::u16string PrivatePath(const char16_t* name) {
+  return WidePath(kPrivateDir) + name;
+}
+
+// Only explicitly edited settings can replace a file. The identity is
+// create-only, even on an interrupted first run or a second app instance.
+absl::Status WritePrivate(const char16_t* name, const std::string& data, bool edit = false) {
+  auto ready = EnsureShare(WidePath(kPrivateDir));
+  if (!ready.ok()) return ready;
+  const auto dest = PrivatePath(name);
+  const auto temp = dest + u"." + WidePath(std::to_string(User::FastCounter())) + u".tmp";
+  {
+    auto file = WritableFile::Open(temp, WriteMode::kCreateNew);
+    if (!file.ok()) return file.status();
+    auto status = file->WriteAt(0, std::as_bytes(std::span(data.data(), data.size())));
+    if (!status.ok()) return status;
+    status = file->Flush();
+    if (!status.ok()) return status;
+  }
+  auto des = [](const std::u16string& path) {
+    return TPtrC(reinterpret_cast<const TUint16*>(path.data()), static_cast<TInt>(path.size()));
+  };
+  RFs fs;
+  TInt rc = fs.Connect();
+  if (rc == KErrNone) {
+    if (edit && std::u16string_view(name) == u"settings.txt")
+      rc = fs.Replace(des(temp), des(dest));
+    else
+      rc = fs.Rename(des(temp), des(dest));
+    if (rc != KErrNone) (void)fs.Delete(des(temp));
+    fs.Close();
+  }
+  return symbian::StatusFromNativeError(rc, "Save phone setup");
+}
+}  // namespace
+
+absl::StatusOr<std::string> PreparePhone(bep::StatusSink& sink) {
+  std::unique_ptr<CTrapCleanup> cleanup(CTrapCleanup::New());
+  if (!cleanup) return absl::ResourceExhaustedError("Setup memory unavailable");
+  auto started = StartCrypto(sink);
+  if (!started.ok()) return started;
+  auto stored = ReadSmall(PrivatePath(u"identity.pem"));
+  if (absl::IsNotFound(stored.status())) {
+    sink.OnLine("Creating device identity");
+    auto fresh = GenerateIdentity();
+    if (!fresh.ok()) return fresh.status();
+    auto check = CheckIdentity(*fresh);
+    if (!check.ok()) return check.status();
+    auto saved = WritePrivate(u"identity.pem", fresh->Encode());
+    if (!saved.ok()) return saved;
+    stored = ReadSmall(PrivatePath(u"identity.pem"));
+  }
+  if (!stored.ok()) return stored.status();
+  auto keys = Identity::Decode(*stored);
+  if (!keys.ok()) return keys.status();
+  return CheckIdentity(*keys);
+}
+
+absl::Status SavePairing(const PairSettings& settings, const std::string& local, bool edit) {
+  auto text = settings.Encode(local);
+  if (!text.ok()) return text.status();
+  auto stored = ReadSmall(PrivatePath(u"identity.pem"));
+  if (!stored.ok()) return stored.status();
+  auto keys = Identity::Decode(*stored);
+  if (!keys.ok()) return keys.status();
+  auto id = ParseCert(keys->certificate);
+  if (!id.ok() || *id != bep::ParseDeviceId(local))
+    return absl::FailedPreconditionError("Phone identity changed");
+  return WritePrivate(u"settings.txt", *text, edit);
+}
+
+absl::StatusOr<Config> LoadConfig(bool* first_run) {
+  *first_run = false;
   ConfigFiles files(ReadSmall);
   auto settings = files.ReadSettings();
+  const bool on_phone = absl::IsNotFound(settings.status());
+  if (on_phone) {
+    settings = ReadSmall(PrivatePath(u"settings.txt"));
+    if (absl::IsNotFound(settings.status())) {
+      // Do not silently give an existing installation a different Device ID.
+      for (auto dir : {u"C:\\Data\\SyncthingConfig\\", u"C:\\SyncthingConfig\\"}) {
+        for (auto name : {u"phone.key", u"phone.crt"}) {
+          auto loose = ReadSmall(std::u16string(dir) + name);
+          if (!absl::IsNotFound(loose.status()))
+            return absl::FailedPreconditionError("Existing phone files. Restore settings.txt");
+        }
+      }
+      *first_run = true;
+    }
+  }
   if (!settings.ok()) return settings.status();
   // Accept a UTF-8 BOM from Windows text editors.
   if(settings->starts_with("\xEF\xBB\xBF"))settings->erase(0,3);
   Config c;
-  c.directory = files.directory();
+  c.directory = on_phone ? kPrivateDir : files.directory();
   for(size_t p=0;p<settings->size();){
     size_t end=settings->find('\n',p);if(end==std::string::npos)end=settings->size();
     std::string line=settings->substr(p,end-p);if(!line.empty()&&line.back()=='\r')line.pop_back();p=end+1;
@@ -403,13 +467,24 @@ absl::StatusOr<Config> LoadConfig(){
     else if(key=="iap"&&ParseNumber(value,std::numeric_limits<unsigned>::max(),&n))c.iap=n;
     else return absl::InvalidArgumentError("invalid settings key/value: "+key);
   }
-  TUint32 address=0;
+  std::uint32_t address=0;
   if(!ParseIp(c.host,&address)||c.folder.empty()||c.folder.size()>128||c.folder.find_first_of("\r\n\t")!=std::string::npos)return absl::InvalidArgumentError("settings: valid server IPv4 and folder required");
-  auto cert = files.Read(u"phone.crt");
-  if (!cert.ok()) return cert.status();
-  auto key = files.Read(u"phone.key");
-  if (!key.ok()) return key.status();
-  c.phone_cert=std::move(*cert);c.phone_key=std::move(*key);
+  if (on_phone) {
+    if (c.peer_id.empty()) return absl::InvalidArgumentError("Missing paired device ID");
+    auto stored = ReadSmall(PrivatePath(u"identity.pem"));
+    if (!stored.ok()) return stored.status();
+    auto keys = Identity::Decode(*stored);
+    if (!keys.ok()) return keys.status();
+    c.phone_cert = std::move(keys->certificate);
+    c.phone_key = std::move(keys->key);
+  } else {
+    auto cert = files.Read(u"phone.crt");
+    if (!cert.ok()) return cert.status();
+    auto key = files.Read(u"phone.key");
+    if (!key.ok()) return key.status();
+    c.phone_cert = std::move(*cert);
+    c.phone_key = std::move(*key);
+  }
   auto local_id=ParseCert(c.phone_cert);if(!local_id.ok())return local_id.status();
   c.local_id=std::move(*local_id);
   // Only legacy configurations without a peer_id may use peer.crt.
@@ -454,7 +529,7 @@ void Run(const Config& cfg,bep::FolderSource& folder,bep::StatusSink& sink,const
       if(!s.ok()){++failures;state.store(Phase::kRetrying);sink.OnLine(std::string(s.message()));Delay(stop,10);continue;}
       state.store(Phase::kSyncing);failures=0;
       bep::SessionConfig session;
-      session.folder_id=cfg.folder;session.device_name="SymbianSync";session.client_name="syncthing-symbian";session.client_version="0.5.6";
+      session.folder_id=cfg.folder;session.device_name="SymbianSync";session.client_name="syncthing-symbian";session.client_version="0.5.7";
       session.local_device_id=cfg.local_id;session.peer_device_id=cfg.peer_id;
       for(int i=0;i<8;++i)session.version_counter_id=(session.version_counter_id<<8)|static_cast<unsigned char>(cfg.local_id[i]);
       bep::Session protocol(tls,sink,folder,session);

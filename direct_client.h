@@ -6,6 +6,7 @@
 #include <string_view>
 #include "absl/status/statusor.h"
 #include "proto/session.h"
+#include "pair_settings.h"
 
 namespace direct {
 enum class Phase {
@@ -20,7 +21,9 @@ struct Config {
   std::string local_id, peer_id;  // raw SHA-256 certificate digests
 };
 // Missing or invalid settings fails closed, without falling back to a test key.
-absl::StatusOr<Config> LoadConfig();
+absl::StatusOr<Config> LoadConfig(bool* first_run);
+absl::StatusOr<std::string> PreparePhone(bep::StatusSink& sink);
+absl::Status SavePairing(const PairSettings& settings, const std::string& local, bool edit);
 absl::StatusOr<std::string> LoadSharePath(std::string_view config_dir);
 void Run(const Config& cfg, bep::FolderSource& folder, bep::StatusSink& sink,
          const std::atomic<bool>& stop, std::atomic<Phase>& state);
